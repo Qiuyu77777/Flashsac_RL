@@ -1,8 +1,9 @@
 """Fresh–Stale Mixing + optional Age-Weighted Sampling for FlashSAC.
 
 HalfCheetah-v4 (seed 0, 1M):
-  * Fresh–Stale Mixing only     → ~15111
-  * + Age-Weighted Sampling β=1 → ~15198  (default in configs / run script)
+  * Fresh–Stale Mixing only      → ~15111
+  * + Age-Weighted Sampling β=1  → ~15198
+  * + Age-Weighted Sampling β=0.2 → ~15258  (default in configs / run script)
 
 Temporal-chunk scheduling is not included in this release.
 """

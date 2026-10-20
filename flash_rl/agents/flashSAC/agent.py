@@ -79,7 +79,7 @@ class FlashSACConfig:
     load_reward_normalizer: bool
 
     # ----- Fresh–Stale Mixing + optional Age-Weighted Sampling -----
-    # HalfCheetah seed0: fresh-stale + age_decay_beta=1.0 (~15198); fresh-stale only ~15111.
+    # HalfCheetah seed0: fresh-stale + age_decay_beta=0.2 (~15258); fresh-stale only ~15111.
     enable_fresh_stale_mixing: bool = True
     fresh_data_ratio: Optional[float] = 0.3
     stale_data_ratio: Optional[float] = None
@@ -90,7 +90,7 @@ class FlashSACConfig:
     enable_age_weighted_sampling: bool = True
     age_decay_mode: str = "exponential"
     age_scale: float = 100_000.0
-    age_decay_beta: float = 1.0
+    age_decay_beta: float = 0.2
     age_decay_alpha: float = 1.0
     age_linear_q_min: float = 0.05
     uniform_mix: float = 0.1

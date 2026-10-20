@@ -1,9 +1,9 @@
 #!/bin/bash
 # Fresh–Stale Mixing (+ optional Age-Weighted Sampling) on HalfCheetah-v4.
 # Usage:
-#   bash scripts/run_fresh_stale_age_weighted.sh              # fresh-stale + age-weighted β=1
-#   bash scripts/run_fresh_stale_age_weighted.sh fresh_stale  # fresh-stale mix only
-#   bash scripts/run_fresh_stale_age_weighted.sh age_weighted # same as default
+#   bash scripts/run_fresh_stale_age_weighted.sh              # A+C β=0.2 (default best seed0)
+#   bash scripts/run_fresh_stale_age_weighted.sh fresh_stale  # A only
+#   bash scripts/run_fresh_stale_age_weighted.sh age_weighted # same as default (β=0.2)
 set -euo pipefail
 cd /data/jhy2/FlashSAC
 source ~/.bashrc 2>/dev/null || true
@@ -20,8 +20,8 @@ case "$MODE" in
   fresh_stale|A|a)
     AGE=false; BETA=0.0; NAME=fresh_stale_mix
     ;;
-  age_weighted|AC|ac|A+C)
-    AGE=true; BETA=1.0; NAME=fresh_stale_age_weighted_beta1
+  age_weighted|AC|ac|A+C|beta02)
+    AGE=true; BETA=0.2; NAME=fresh_stale_age_weighted_beta02
     ;;
   *)
     echo "Usage: $0 [fresh_stale|age_weighted]"; exit 1

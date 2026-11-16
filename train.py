@@ -154,6 +154,10 @@ def run(args: argparse.Namespace) -> None:
             # updates_per_interaction_step can be below 1.0
             update_counter += cfg.updates_per_interaction_step
             while update_counter >= 1:
+                # Delayed age-decay β is keyed on environment steps (not gradient updates).
+                # Set before sample() inside agent.update() so this step's env_step is used.
+                if hasattr(agent, "set_schedule_env_step"):
+                    agent.set_schedule_env_step(env_step)
                 update_info = agent.update()
                 logger.update_metric(**update_info)
                 update_counter -= 1

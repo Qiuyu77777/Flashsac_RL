@@ -1,5 +1,6 @@
 import math
 import os
+import time
 from dataclasses import dataclass, replace
 from typing import Any, MutableMapping, Optional, cast
 
@@ -9,6 +10,46 @@ import torch.optim as optim
 from torch.amp.grad_scaler import GradScaler
 
 from flash_rl.agents.base_agent import BaseAgent
+from flash_rl.agents.flashSAC.ag_ldc import (
+    AGLDCModules,
+    QuantileEMA,
+    ag_ldc_enabled,
+    build_ag_ldc_modules,
+    calibrate_support_threshold,
+    compute_actor_aux_loss,
+    dynamics_consistency_weights,
+    encode_pair,
+    frozen_predict,
+    residual_energy,
+    update_predictor_with_calib,
+)
+from flash_rl.agents.flashSAC.ag_ldc_v2 import (
+    AGLDCv2Modules,
+    AGLDCv2State,
+    MedianEMA,
+    RobustScaleEMA,
+    ag_ldc_v2_enabled,
+    ag_ldc_v2_needs_predictor,
+    build_ag_ldc_v2_modules,
+    calibrate_support_threshold_v2,
+    compute_actor_aux_loss_v2,
+    update_predictor_v2,
+)
+from flash_rl.agents.flashSAC.actor_opt import build_actor_opt_controller
+from flash_rl.agents.flashSAC.latent_constraint import (
+    FlashSACActorTrunk,
+    LatentDynamicsPredictor,
+    _param_delta,
+    _set_params_from_old_plus_scaled_delta,
+    backtrack_actor_params,
+    copy_actor_trunk_to_target,
+    ema_update_actor_trunk,
+    isolated_torch_rng,
+    prediction_error,
+    representation_variance,
+    snapshot_actor_params,
+    update_latent_predictor,
+)
 from flash_rl.agents.flashSAC.network import (
     FlashSACActor,
     FlashSACDoubleCritic,
@@ -96,6 +137,190 @@ class FlashSACConfig:
     uniform_mix: float = 0.1
     min_sampling_weight: Optional[float] = None
     max_sampling_weight: Optional[float] = None
+    # Delayed C (A+C-v2). Defaults 0/0 ⇒ immediate target β (legacy). warmup>0 rejected.
+    age_decay_enable_after_env_steps: int = 0
+    age_decay_warmup_env_steps: int = 0
+
+    # ----- JEPA-inspired latent dynamics / constraint (off by default) -----
+    # enable_latent_predictor: train g_φ + EMA trunk, log e/Δe (no Actor backtrack).
+    # enable_latent_constraint: also apply Δe≤ρ_out backtrack (implies predictor).
+    # enable_latent_param_constraint: also α·||Δψ||/(||ψ||+ε)≤ρ_param (Combined).
+    # ρ_out scale: 100k HalfCheetah window-avg Δe_full ≈ 1e-5 (max≈7e-5); old 0.01–0.2 never fired.
+    # ρ_param scale: relative; calibrated ~1e-3 (~1.5× p90 of ||Δψ||/||ψ|| under formal A+C).
+    enable_latent_predictor: bool = False
+    enable_latent_constraint: bool = False
+    enable_latent_param_constraint: bool = False
+    latent_rho_out: float = 2.0e-5
+    latent_rho_param: float = 1.0e-3
+    latent_param_eps: float = 1.0e-12
+    latent_ema_tau: float = 0.01
+    latent_pred_lr: float = 3e-4
+    latent_pred_hidden_dim: Optional[int] = None  # default: actor_hidden_dim
+    latent_monitor_size: int = 256
+    # Descending backtrack schedule; 0.0 = skip update if none satisfy Δe ≤ ρ_out.
+    latent_backtrack_alphas: tuple[float, ...] = (0.5, 0.25, 0.125, 0.0)
+
+    # ----- AG-LDC v1.2 (defaults off; independent of old LC backtrack) -----
+    enable_ag_ldc_predictor: bool = False
+    enable_ag_ldc_large: bool = False  # Dynamics-Consistency Reweighting
+    enable_ag_ldc_small: bool = False  # Local Advantage Guidance
+    enable_ag_ldc_support: bool = False  # Empirical Support Constraint on z_hat_pi
+    ag_ldc_warmup_env_steps: int = 20_000
+    ag_ldc_lambda_a: float = 0.1
+    ag_ldc_lambda_s: float = 0.1
+    ag_ldc_beta: float = 0.5
+    ag_ldc_knn_k: int = 32
+    ag_ldc_v_samples: int = 4
+    ag_ldc_adv_tau: float = 1.0
+    ag_ldc_action_kernel_sigma: float = 1.0
+    ag_ldc_reweight_gamma: float = 0.5
+    ag_ldc_reweight_kappa: float = 10.0
+    ag_ldc_w_min: float = 0.2
+    ag_ldc_w_max: float = 1.5
+    ag_ldc_quantile_q: float = 0.9
+    ag_ldc_r_ema: float = 0.01
+    ag_ldc_ema_tau: float = 0.01
+    ag_ldc_pred_lr: float = 3.0e-4
+    ag_ldc_pred_hidden_dim: Optional[int] = None
+    ag_ldc_monitor_size: int = 256
+    ag_ldc_r_supp_floor: float = 1.0e-6
+
+    # ----- AG-LDC v2 (defaults off; independent of v1 and old LC) -----
+    # Small: confidence-gated AWR (log-π). Large L1: empirical support. Combined: gated both.
+    enable_ag_ldc_v2_small: bool = False
+    enable_ag_ldc_v2_large_l1: bool = False
+    enable_ag_ldc_v2_combined: bool = False
+    enable_ag_ldc_v2_latent_ablation: bool = False
+    # If True with Combined, Large may fire even when Small gate fails (default False).
+    ag_ldc_v2_large_independent_of_gate: bool = False
+    ag_ldc_v2_warmup_env_steps: int = 20_000
+    ag_ldc_v2_lambda_a: float = 0.1
+    ag_ldc_v2_lambda_s: float = 0.1
+    ag_ldc_v2_lambda_lat: float = 0.1
+    ag_ldc_v2_beta_max: float = 0.5
+    ag_ldc_v2_knn_k: int = 32
+    ag_ldc_v2_v_samples: int = 4
+    # Confidence gate
+    ag_ldc_v2_confidence_gate_enabled: bool = True
+    ag_ldc_v2_adv_confidence_threshold: float = 1.0
+    ag_ldc_v2_q_disagreement_threshold: float = 2.0
+    ag_ldc_v2_min_valid_fraction: float = 0.05
+    ag_ldc_v2_adv_scale_ema_decay: float = 0.01
+    # AWR weights (conservative: clip 3 → max exp≈20 before optional hard max)
+    ag_ldc_v2_awr_temperature: float = 1.0
+    ag_ldc_v2_awr_weight_clip: float = 3.0
+    ag_ldc_v2_awr_min_weight: float = 0.0
+    ag_ldc_v2_awr_max_weight: float = 20.0
+    ag_ldc_v2_awr_normalize_weights: bool = True
+    # Large L1 support radius
+    ag_ldc_v2_support_quantile: float = 0.6
+    ag_ldc_v2_support_radius_ema_decay: float = 0.01
+    ag_ldc_v2_support_radius_min: float = 1.0e-6
+    ag_ldc_v2_support_radius_max: float = 10.0
+    ag_ldc_v2_support_distance_mode: str = "mean"  # mean | min
+    ag_ldc_v2_r_supp_floor: float = 1.0e-6
+    # Shared predictor / logging
+    ag_ldc_v2_ema_tau: float = 0.01
+    ag_ldc_v2_pred_lr: float = 3.0e-4
+    ag_ldc_v2_pred_hidden_dim: Optional[int] = None
+    ag_ldc_v2_monitor_size: int = 256
+    ag_ldc_v2_grad_diag_period: int = 50  # actor updates; 0 = disable
+
+    # ----- Actor optimization controllers (default off; does not change SAC loss) -----
+    # method: none | agc | ass | kl | natr  (exactly one; no fusion by default)
+    actor_opt_method: str = "none"
+    actor_opt_agc_ema_decay: float = 0.05
+    actor_opt_agc_kappa: float = 1.5
+    actor_opt_agc_tau_min: float = 1.0e-3
+    actor_opt_agc_tau_max: float = 50.0
+    actor_opt_agc_warmup_updates: int = 100
+    actor_opt_agc_norm_floor: float = 1.0e-8
+    # ASS
+    actor_opt_ass_ema_decay: float = 0.05
+    actor_opt_ass_kappa: float = 2.0
+    actor_opt_ass_cos_min: float = 0.0
+    actor_opt_ass_alpha_min: float = 0.1
+    actor_opt_ass_shrink: float = 0.5
+    actor_opt_ass_recover: float = 1.05
+    actor_opt_ass_warmup_updates: int = 100
+    actor_opt_ass_norm_floor: float = 1.0e-8
+    # KL trust region (original)
+    actor_opt_kl_threshold: float = 0.05
+    actor_opt_kl_max_tries: int = 4
+    actor_opt_kl_shrink: float = 0.5
+    actor_opt_kl_alpha_min: float = 0.125
+    # KL-Adapt
+    actor_opt_kl_adapt_delta_init: float = 0.05
+    actor_opt_kl_adapt_delta_min: float = 0.005
+    actor_opt_kl_adapt_delta_max: float = 0.2
+    actor_opt_kl_adapt_ema_decay: float = 0.05
+    actor_opt_kl_adapt_low_ratio: float = 0.3
+    actor_opt_kl_adapt_high_ratio: float = 0.9
+    actor_opt_kl_adapt_expand: float = 1.05
+    actor_opt_kl_adapt_contract: float = 0.95
+    actor_opt_kl_adapt_max_rel_change: float = 0.1
+    actor_opt_kl_adapt_hysteresis: int = 3
+    actor_opt_kl_adapt_max_tries: int = 4
+    actor_opt_kl_adapt_shrink: float = 0.5
+    actor_opt_kl_adapt_alpha_min: float = 0.125
+    # KL-Backtrack
+    actor_opt_kl_backtrack_threshold: float = 0.05
+    actor_opt_kl_backtrack_max_tries: int = 4
+    actor_opt_kl_backtrack_shrink: float = 0.5
+    actor_opt_kl_backtrack_alpha_min: float = 0.125
+    # KL-Robust
+    actor_opt_kl_robust_threshold: float = 0.05
+    actor_opt_kl_robust_c: float = 1.0
+    actor_opt_kl_robust_p95_gate: bool = True
+    actor_opt_kl_robust_p95_mult: float = 3.0
+    actor_opt_kl_robust_max_tries: int = 4
+    actor_opt_kl_robust_shrink: float = 0.5
+    actor_opt_kl_robust_alpha_min: float = 0.125
+    actor_opt_kl_robust_on_fail: str = "keep_min_alpha"
+    # KL-Hybrid (Adapt + Backtrack skip)
+    actor_opt_kl_hybrid_delta_init: float = 0.05
+    actor_opt_kl_hybrid_delta_min: float = 0.005
+    actor_opt_kl_hybrid_delta_max: float = 0.2
+    actor_opt_kl_hybrid_ema_decay: float = 0.05
+    actor_opt_kl_hybrid_low_ratio: float = 0.3
+    actor_opt_kl_hybrid_high_ratio: float = 0.9
+    actor_opt_kl_hybrid_expand: float = 1.05
+    actor_opt_kl_hybrid_contract: float = 0.95
+    actor_opt_kl_hybrid_max_rel_change: float = 0.1
+    actor_opt_kl_hybrid_hysteresis: int = 3
+    actor_opt_kl_hybrid_max_tries: int = 4
+    actor_opt_kl_hybrid_shrink: float = 0.5
+    actor_opt_kl_hybrid_alpha_min: float = 0.125
+    # NATR (light)
+    actor_opt_natr_ema_decay: float = 0.05
+    actor_opt_natr_cos_min: float = 0.1
+    actor_opt_natr_z_max: float = 2.0
+    actor_opt_natr_alpha_min: float = 0.1
+    actor_opt_natr_shrink: float = 0.5
+    actor_opt_natr_recover: float = 1.1
+    actor_opt_natr_warmup_updates: int = 100
+    actor_opt_natr_norm_floor: float = 1.0e-8
+
+
+def _resolve_ag_ldc_v2_arms(cfg: FlashSACConfig) -> tuple[bool, bool, bool, bool]:
+    """Return (enable_small, enable_support, enable_latent, gate_support_with_small)."""
+    combined = bool(cfg.enable_ag_ldc_v2_combined)
+    small = bool(cfg.enable_ag_ldc_v2_small) or combined
+    support = bool(cfg.enable_ag_ldc_v2_large_l1) or combined
+    latent = bool(cfg.enable_ag_ldc_v2_latent_ablation)
+    if combined:
+        gate = not bool(cfg.ag_ldc_v2_large_independent_of_gate)
+    else:
+        gate = False  # Large-only is independent of Small gate
+    return small, support, latent, gate
+
+
+def _make_v2_r_supp(cfg: FlashSACConfig) -> QuantileEMA:
+    return QuantileEMA(
+        q=cfg.ag_ldc_v2_support_quantile,
+        ema=cfg.ag_ldc_v2_support_radius_ema_decay,
+        init=1e-3,
+    )
 
 
 def _init_flashsac_networks(
@@ -277,6 +502,16 @@ def _sample_flashsac_actions(
     return noise, actions, cur_count + 1, cur_n
 
 
+def _monitor_slice(batch: dict[str, torch.Tensor], monitor_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Small subset for latent constraint checks (actor obs / action / next obs)."""
+    n = int(batch["actor_observation"].shape[0])
+    m = min(int(monitor_size), n)
+    obs = batch["actor_observation"][:m]
+    actions = batch["action"][:m]
+    next_obs = batch["actor_next_observation"][:m]
+    return obs, actions, next_obs
+
+
 def _update_networks(
     batch: dict[str, torch.Tensor],
     actor: Network,
@@ -287,9 +522,242 @@ def _update_networks(
     do_actor_update: bool,
     device: torch.device,
     grad_scaler: Optional[GradScaler],
+    latent_target_trunk: Optional[torch.nn.Module] = None,
+    latent_predictor: Optional[torch.nn.Module] = None,
+    latent_pred_optimizer: Optional[torch.optim.Optimizer] = None,
+    ag_ldc_mods: Optional[AGLDCModules] = None,
+    ag_ldc_env_step: int = 0,
+    ag_ldc_v2_mods: Optional[AGLDCv2Modules] = None,
+    ag_ldc_v2_state: Optional[AGLDCv2State] = None,
+    actor_opt_ctrl: Optional[Any] = None,
 ) -> dict[str, torch.Tensor]:
+    latent_info: dict[str, float] = {}
+    ag_info: dict[str, float] = {}
+    ag_v2_info: dict[str, float] = {}
+
+    if ag_ldc_enabled(cfg) and (cfg.enable_latent_predictor or cfg.enable_latent_constraint):
+        raise RuntimeError("AG-LDC and old latent constraint/predictor must not be enabled together")
+    if ag_ldc_v2_enabled(cfg) and (cfg.enable_latent_predictor or cfg.enable_latent_constraint):
+        raise RuntimeError("AG-LDC v2 and old latent constraint/predictor must not be enabled together")
+    if ag_ldc_enabled(cfg) and ag_ldc_v2_enabled(cfg):
+        raise RuntimeError("AG-LDC v1 and v2 must not be enabled together")
+
+    # Latent modes (old LC — unchanged):
+    # - constraint: must measure e_old / snapshot BEFORE actor step, then backtrack AFTER.
+    # - predictor-only: defer all latent work until AFTER actor+critic+target updates so the
+    #   SAC Adam path matches base (avoids pre-actor CUDA side effects on GPU).
+    use_latent_modules = (
+        (cfg.enable_latent_predictor or cfg.enable_latent_constraint)
+        and latent_target_trunk is not None
+        and latent_predictor is not None
+        and latent_pred_optimizer is not None
+    )
+    apply_constraint = bool(cfg.enable_latent_constraint and use_latent_modules)
+    use_pred_only = bool(use_latent_modules and not apply_constraint)
+
+    use_ag = ag_ldc_enabled(cfg) and ag_ldc_mods is not None
+    past_warmup = int(ag_ldc_env_step) >= int(cfg.ag_ldc_warmup_env_steps)
+
+    use_ag_v2 = ag_ldc_v2_enabled(cfg) and ag_ldc_v2_state is not None
+    past_warmup_v2 = int(ag_ldc_env_step) >= int(cfg.ag_ldc_v2_warmup_env_steps)
+    v2_small, v2_support, v2_latent, v2_gate_supp = _resolve_ag_ldc_v2_arms(cfg)
+
+    old_snap = None
+    e_old = None
+    mon_obs = mon_act = mon_next = None
+    latent_overhead_s = 0.0
+    ag_overhead_s = 0.0
+    ag_v2_overhead_s = 0.0
+
+    # ----- AG-LDC predictor + Large-only reweight (before SAC) -----
+    if use_ag and do_actor_update:
+        assert ag_ldc_mods is not None
+        t_ag0 = time.perf_counter()
+        mon_obs, mon_act, mon_next = _monitor_slice(batch, cfg.ag_ldc_monitor_size)
+        pred_stats = update_predictor_with_calib(
+            actor_network=actor.network,
+            mods=ag_ldc_mods,
+            obs=mon_obs,
+            actions=mon_act,
+            next_obs=mon_next,
+            ema_tau=cfg.ag_ldc_ema_tau,
+        )
+        ag_info.update(pred_stats)
+        with torch.no_grad():
+            z_m, z_tm = encode_pair(actor.network, ag_ldc_mods.target_trunk, mon_obs, mon_next)
+            if cfg.enable_ag_ldc_support or cfg.enable_ag_ldc_small:
+                ag_info.update(
+                    calibrate_support_threshold(ag_ldc_mods, z_m, z_tm, cfg.ag_ldc_knn_k)
+                )
+        if cfg.enable_ag_ldc_large and past_warmup:
+            with torch.no_grad():
+                z_b, z_tb = encode_pair(
+                    actor.network,
+                    ag_ldc_mods.target_trunk,
+                    batch["actor_observation"],
+                    batch["actor_next_observation"],
+                )
+                z_hat_b = frozen_predict(ag_ldc_mods.predictor, z_b, batch["action"])
+                d_res = residual_energy(z_hat_b, z_tb)
+                w, w_info = dynamics_consistency_weights(
+                    d_res,
+                    ag_ldc_mods.r_res.value,
+                    gamma=cfg.ag_ldc_reweight_gamma,
+                    kappa=cfg.ag_ldc_reweight_kappa,
+                    w_min=cfg.ag_ldc_w_min,
+                    w_max=cfg.ag_ldc_w_max,
+                )
+                batch["sample_weight"] = w.to(device=device, dtype=torch.float32)
+                ag_info.update(w_info)
+        ag_overhead_s += time.perf_counter() - t_ag0
+
+    aux_fn = None
+    if use_ag and do_actor_update and past_warmup and (cfg.enable_ag_ldc_small or cfg.enable_ag_ldc_support):
+        assert ag_ldc_mods is not None
+
+        def aux_fn(actions_pi: torch.Tensor, batch_in: dict[str, torch.Tensor]):
+            t1 = time.perf_counter()
+            loss, info = compute_actor_aux_loss(
+                actor_network=actor.network,
+                critic_network=critic.network,
+                temperature_net=temperature.network,
+                predictor=ag_ldc_mods.predictor,
+                target_trunk=ag_ldc_mods.target_trunk,
+                obs=batch_in["actor_observation"],
+                next_obs=batch_in["actor_next_observation"],
+                actions_buf=batch_in["action"],
+                actions_pi=actions_pi,
+                enable_small=bool(cfg.enable_ag_ldc_small),
+                enable_support=bool(cfg.enable_ag_ldc_support),
+                lambda_a=cfg.ag_ldc_lambda_a,
+                lambda_s=cfg.ag_ldc_lambda_s,
+                beta=cfg.ag_ldc_beta,
+                knn_k=cfg.ag_ldc_knn_k,
+                v_samples=cfg.ag_ldc_v_samples,
+                adv_tau=cfg.ag_ldc_adv_tau,
+                action_sigma=cfg.ag_ldc_action_kernel_sigma,
+                r_supp=ag_ldc_mods.r_supp.value,
+                r_supp_floor=cfg.ag_ldc_r_supp_floor,
+            )
+            nonlocal ag_overhead_s
+            ag_overhead_s += time.perf_counter() - t1
+            return loss, info
+
+    # ----- AG-LDC v2: predictor calib (if needed) + aux -----
+    aux_fn_v2 = None
+    enable_grad_diag_v2 = False
+    if use_ag_v2 and do_actor_update:
+        assert ag_ldc_v2_state is not None
+        t_v2 = time.perf_counter()
+        if ag_ldc_v2_mods is not None and (v2_support or v2_latent):
+            mon_obs_v2, mon_act_v2, mon_next_v2 = _monitor_slice(batch, cfg.ag_ldc_v2_monitor_size)
+            pred_stats = update_predictor_v2(
+                actor_network=actor.network,
+                mods=ag_ldc_v2_mods,
+                obs=mon_obs_v2,
+                actions=mon_act_v2,
+                next_obs=mon_next_v2,
+                ema_tau=cfg.ag_ldc_v2_ema_tau,
+            )
+            ag_v2_info.update(pred_stats)
+            if v2_support:
+                with torch.no_grad():
+                    z_m, z_tm = encode_pair(
+                        actor.network, ag_ldc_v2_mods.target_trunk, mon_obs_v2, mon_next_v2
+                    )
+                    ag_v2_info.update(
+                        calibrate_support_threshold_v2(
+                            ag_ldc_v2_state,
+                            z_m,
+                            z_tm,
+                            cfg.ag_ldc_v2_knn_k,
+                            support_radius_min=cfg.ag_ldc_v2_support_radius_min,
+                            support_radius_max=cfg.ag_ldc_v2_support_radius_max,
+                        )
+                    )
+        ag_v2_overhead_s += time.perf_counter() - t_v2
+
+        if past_warmup_v2 and (v2_small or v2_support or v2_latent):
+            period = int(cfg.ag_ldc_v2_grad_diag_period)
+            enable_grad_diag_v2 = period > 0 and (
+                ag_ldc_v2_state.actor_update_count % period == 0
+            )
+
+            def aux_fn_v2(actions_pi: torch.Tensor, batch_in: dict[str, torch.Tensor]):
+                t1 = time.perf_counter()
+                pred = ag_ldc_v2_mods.predictor if ag_ldc_v2_mods is not None else None
+                trunk = ag_ldc_v2_mods.target_trunk if ag_ldc_v2_mods is not None else None
+                loss, info, comps = compute_actor_aux_loss_v2(
+                    actor_network=actor.network,
+                    critic_network=critic.network,
+                    temperature_net=temperature.network,
+                    obs=batch_in["actor_observation"],
+                    next_obs=batch_in["actor_next_observation"],
+                    actions_buf=batch_in["action"],
+                    actions_pi=actions_pi,
+                    state=ag_ldc_v2_state,
+                    predictor=pred,
+                    target_trunk=trunk,
+                    enable_small=bool(v2_small),
+                    enable_support=bool(v2_support),
+                    enable_latent_ablation=bool(v2_latent),
+                    gate_support_with_small=bool(v2_gate_supp),
+                    lambda_a=cfg.ag_ldc_v2_lambda_a,
+                    v_samples=cfg.ag_ldc_v2_v_samples,
+                    confidence_gate_enabled=cfg.ag_ldc_v2_confidence_gate_enabled,
+                    adv_confidence_threshold=cfg.ag_ldc_v2_adv_confidence_threshold,
+                    q_disagreement_threshold=cfg.ag_ldc_v2_q_disagreement_threshold,
+                    min_valid_fraction=cfg.ag_ldc_v2_min_valid_fraction,
+                    awr_temperature=cfg.ag_ldc_v2_awr_temperature,
+                    awr_weight_clip=cfg.ag_ldc_v2_awr_weight_clip,
+                    awr_min_weight=cfg.ag_ldc_v2_awr_min_weight,
+                    awr_max_weight=cfg.ag_ldc_v2_awr_max_weight,
+                    awr_normalize_weights=cfg.ag_ldc_v2_awr_normalize_weights,
+                    lambda_s=cfg.ag_ldc_v2_lambda_s,
+                    knn_k=cfg.ag_ldc_v2_knn_k,
+                    support_distance_mode=cfg.ag_ldc_v2_support_distance_mode,
+                    r_supp_floor=cfg.ag_ldc_v2_r_supp_floor,
+                    lambda_lat=cfg.ag_ldc_v2_lambda_lat,
+                    beta_max=cfg.ag_ldc_v2_beta_max,
+                    update_emas=True,
+                )
+                nonlocal ag_v2_overhead_s
+                ag_v2_overhead_s += time.perf_counter() - t1
+                return loss, info, comps
+
+    # Prefer v2 aux over v1 when v2 is active (mutually exclusive by config check).
+    aux_fn_final = aux_fn_v2 if aux_fn_v2 is not None else aux_fn
+
     if do_actor_update:
-        # Update actor
+        if apply_constraint:
+            assert latent_target_trunk is not None and latent_predictor is not None
+            assert latent_pred_optimizer is not None
+            mon_obs, mon_act, mon_next = _monitor_slice(batch, cfg.latent_monitor_size)
+            t0 = time.perf_counter()
+            pred_stats = update_latent_predictor(
+                actor_network=actor.network,
+                target_trunk=latent_target_trunk,
+                predictor=latent_predictor,
+                optimizer=latent_pred_optimizer,
+                obs=mon_obs,
+                actions=mon_act,
+                next_obs=mon_next,
+            )
+            latent_info.update(pred_stats)
+            e_old = prediction_error(
+                actor.network, latent_target_trunk, latent_predictor, mon_obs, mon_act, mon_next
+            )
+            latent_info["latent/z_var"] = float(representation_variance(actor.network, mon_obs).item())
+            old_snap = snapshot_actor_params(actor.network)
+            latent_overhead_s += time.perf_counter() - t0
+        elif use_pred_only:
+            # Snapshot only (no encode / pred train) so pre-actor compute matches base as closely
+            # as possible; Δe is measured after the SAC step via temporary param restore.
+            t0 = time.perf_counter()
+            old_snap = snapshot_actor_params(actor.network)
+            latent_overhead_s += time.perf_counter() - t0
+
+        # Update actor (SAC + optional AG-LDC aux)
         actor_info = update_actor(
             actor=actor,
             critic=critic,
@@ -299,7 +767,37 @@ def _update_networks(
             device=device,
             use_amp=cfg.use_amp,
             grad_scaler=grad_scaler,
+            aux_loss_fn=aux_fn_final,
+            enable_grad_diag=bool(enable_grad_diag_v2),
+            actor_opt_ctrl=actor_opt_ctrl,
         )
+        if use_ag_v2 and ag_ldc_v2_state is not None:
+            ag_ldc_v2_state.actor_update_count += 1
+
+        if apply_constraint:
+            assert old_snap is not None and e_old is not None
+            assert mon_obs is not None and mon_act is not None and mon_next is not None
+            assert latent_target_trunk is not None and latent_predictor is not None
+            t1 = time.perf_counter()
+            bt = backtrack_actor_params(
+                actor_network=actor.network,
+                old_snap=old_snap,
+                target_trunk=latent_target_trunk,
+                predictor=latent_predictor,
+                obs=mon_obs,
+                actions=mon_act,
+                next_obs=mon_next,
+                e_old=e_old,
+                rho_out=cfg.latent_rho_out,
+                alphas=cfg.latent_backtrack_alphas,
+                apply=True,
+                enable_param_constraint=bool(cfg.enable_latent_param_constraint),
+                rho_param=cfg.latent_rho_param,
+                param_eps=cfg.latent_param_eps,
+            )
+            latent_info.update(bt)
+            ema_update_actor_trunk(actor.network, latent_target_trunk, cfg.latent_ema_tau)
+            latent_overhead_s += time.perf_counter() - t1
 
         # Update temperature
         temperature_info = update_temperature(
@@ -332,12 +830,70 @@ def _update_networks(
         target_network=target_critic,
     )
 
+    # Predictor-only: encode / train / log AFTER full SAC step (Actor/Critic Adam path ≡ base).
+    if use_pred_only and do_actor_update:
+        assert old_snap is not None
+        assert latent_target_trunk is not None and latent_predictor is not None
+        assert latent_pred_optimizer is not None
+        mon_obs, mon_act, mon_next = _monitor_slice(batch, cfg.latent_monitor_size)
+        t2 = time.perf_counter()
+        # Temporarily restore pre-actor params to read e_old, then put the Adam step back.
+        new_snap = snapshot_actor_params(actor.network)
+        delta = _param_delta(new_snap, old_snap)
+        _set_params_from_old_plus_scaled_delta(actor.network, old_snap, delta, 0.0)
+        e_old = prediction_error(
+            actor.network, latent_target_trunk, latent_predictor, mon_obs, mon_act, mon_next
+        )
+        _set_params_from_old_plus_scaled_delta(actor.network, old_snap, delta, 1.0)
+        bt = backtrack_actor_params(
+            actor_network=actor.network,
+            old_snap=old_snap,
+            target_trunk=latent_target_trunk,
+            predictor=latent_predictor,
+            obs=mon_obs,
+            actions=mon_act,
+            next_obs=mon_next,
+            e_old=e_old,
+            rho_out=cfg.latent_rho_out,
+            alphas=cfg.latent_backtrack_alphas,
+            apply=False,
+            enable_param_constraint=bool(cfg.enable_latent_param_constraint),
+            rho_param=cfg.latent_rho_param,
+            param_eps=cfg.latent_param_eps,
+        )
+        pred_stats = update_latent_predictor(
+            actor_network=actor.network,
+            target_trunk=latent_target_trunk,
+            predictor=latent_predictor,
+            optimizer=latent_pred_optimizer,
+            obs=mon_obs,
+            actions=mon_act,
+            next_obs=mon_next,
+        )
+        ema_update_actor_trunk(actor.network, latent_target_trunk, cfg.latent_ema_tau)
+        latent_overhead_s += time.perf_counter() - t2
+        latent_info.update(pred_stats)
+        latent_info.update(bt)
+        latent_info["latent/z_var"] = float(representation_variance(actor.network, mon_obs).item())
+
+    if (apply_constraint or use_pred_only) and do_actor_update:
+        latent_info["latent/overhead_ms"] = latent_overhead_s * 1000.0
+    if use_ag and do_actor_update:
+        ag_info["ag_ldc/overhead_ms"] = ag_overhead_s * 1000.0
+        ag_info["ag_ldc/warmup_active"] = 0.0 if past_warmup else 1.0
+    if use_ag_v2 and do_actor_update:
+        ag_v2_info["ag_ldc_v2/overhead_ms"] = ag_v2_overhead_s * 1000.0
+        ag_v2_info["ag_ldc_v2/warmup_active"] = 0.0 if past_warmup_v2 else 1.0
+
     # Merge all info dicts
     update_info = {
         **actor_info,
         **critic_info,
         **target_critic_info,
         **temperature_info,
+        **latent_info,
+        **ag_info,
+        **ag_v2_info,
     }
 
     return update_info
@@ -374,7 +930,13 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         temp_target_entropy = 0.5 * self._action_dim * math.log(2 * math.pi * math.e * cfg.temp_target_sigma**2)
         compile_mode = _resolve_compile_mode(cfg.compile_mode)
-        cfg = replace(cfg, temp_target_entropy=temp_target_entropy, compile_mode=compile_mode)
+        alphas = tuple(float(a) for a in cfg.latent_backtrack_alphas)
+        cfg = replace(
+            cfg,
+            temp_target_entropy=temp_target_entropy,
+            compile_mode=compile_mode,
+            latent_backtrack_alphas=alphas,
+        )
 
         super().__init__(
             observation_space,
@@ -457,12 +1019,98 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             uniform_mix=self._cfg.uniform_mix,
             min_sampling_weight=self._cfg.min_sampling_weight,
             max_sampling_weight=self._cfg.max_sampling_weight,
+            age_decay_enable_after_env_steps=self._cfg.age_decay_enable_after_env_steps,
+            age_decay_warmup_env_steps=self._cfg.age_decay_warmup_env_steps,
         )
         self._scheduled_sampler = ScheduledSampler(
             buffer=self._replay_buffer,
             cfg=schedule_cfg,
             device=self._device,
         )
+
+        # Optional latent dynamics / constraint modules.
+        # Init under isolated RNG so weight init does not shift exploration noise stream.
+        self._latent_target_trunk: Optional[FlashSACActorTrunk] = None
+        self._latent_predictor: Optional[LatentDynamicsPredictor] = None
+        self._latent_pred_optimizer: Optional[optim.Optimizer] = None
+        need_latent = self._cfg.enable_latent_predictor or self._cfg.enable_latent_constraint
+        if need_latent:
+            pred_h = self._cfg.latent_pred_hidden_dim or self._cfg.actor_hidden_dim
+            with isolated_torch_rng(int(self._cfg.seed) + 917_341):
+                trunk = FlashSACActorTrunk(
+                    num_blocks=self._cfg.actor_num_blocks,
+                    input_dim=self._actor_observation_dim,
+                    hidden_dim=self._cfg.actor_hidden_dim,
+                ).to(self._device)
+                predictor = LatentDynamicsPredictor(
+                    z_dim=self._cfg.actor_hidden_dim,
+                    action_dim=self._action_dim,
+                    hidden_dim=pred_h,
+                ).to(self._device)
+            copy_actor_trunk_to_target(self._actor.network, trunk)
+            trunk.eval()
+            for p in trunk.parameters():
+                p.requires_grad_(False)
+            use_fused = self._device.type == "cuda" and torch.cuda.is_available()
+            pred_opt = optim.Adam(predictor.parameters(), lr=self._cfg.latent_pred_lr, fused=use_fused)
+            self._latent_target_trunk = trunk
+            self._latent_predictor = predictor
+            self._latent_pred_optimizer = pred_opt
+
+        # AG-LDC modules (independent of old LC).
+        self._ag_ldc_mods: Optional[AGLDCModules] = None
+        self._ag_ldc_env_step: int = 0
+        self._ag_ldc_v2_mods: Optional[AGLDCv2Modules] = None
+        self._ag_ldc_v2_state: Optional[AGLDCv2State] = None
+        if ag_ldc_enabled(self._cfg):
+            if need_latent:
+                raise RuntimeError("Cannot enable AG-LDC together with old latent_constraint/predictor")
+            if ag_ldc_v2_enabled(self._cfg):
+                raise RuntimeError("Cannot enable AG-LDC v1 and v2 together")
+            pred_h = self._cfg.ag_ldc_pred_hidden_dim or self._cfg.actor_hidden_dim
+            with isolated_torch_rng(int(self._cfg.seed) + 827_113):
+                self._ag_ldc_mods = build_ag_ldc_modules(
+                    self._actor.network,
+                    num_blocks=self._cfg.actor_num_blocks,
+                    input_dim=self._actor_observation_dim,
+                    z_dim=self._cfg.actor_hidden_dim,
+                    action_dim=self._action_dim,
+                    pred_hidden=pred_h,
+                    pred_lr=self._cfg.ag_ldc_pred_lr,
+                    device=self._device,
+                    quantile_q=self._cfg.ag_ldc_quantile_q,
+                    r_ema=self._cfg.ag_ldc_r_ema,
+                )
+        if ag_ldc_v2_enabled(self._cfg):
+            if need_latent:
+                raise RuntimeError("Cannot enable AG-LDC v2 together with old latent_constraint/predictor")
+            decay = self._cfg.ag_ldc_v2_adv_scale_ema_decay
+            self._ag_ldc_v2_state = AGLDCv2State(
+                adv_scale=RobustScaleEMA(decay=decay, init=1.0, floor=1e-4),
+                q_dis_scale=MedianEMA(decay=decay, init=1.0, floor=1e-6),
+                r_supp=_make_v2_r_supp(self._cfg),
+            )
+            if ag_ldc_v2_needs_predictor(self._cfg):
+                pred_h = self._cfg.ag_ldc_v2_pred_hidden_dim or self._cfg.actor_hidden_dim
+                with isolated_torch_rng(int(self._cfg.seed) + 927_221):
+                    self._ag_ldc_v2_mods = build_ag_ldc_v2_modules(
+                        self._actor.network,
+                        num_blocks=self._cfg.actor_num_blocks,
+                        input_dim=self._actor_observation_dim,
+                        z_dim=self._cfg.actor_hidden_dim,
+                        action_dim=self._action_dim,
+                        pred_hidden=pred_h,
+                        pred_lr=self._cfg.ag_ldc_v2_pred_lr,
+                        device=self._device,
+                        support_quantile=self._cfg.ag_ldc_v2_support_quantile,
+                        support_radius_ema_decay=self._cfg.ag_ldc_v2_support_radius_ema_decay,
+                        adv_scale_ema_decay=decay,
+                    )
+                    # Share the agent-level state object with modules.
+                    self._ag_ldc_v2_mods.state = self._ag_ldc_v2_state
+
+        # Actor-opt controller (None when method=none ⇒ identical update_actor path).
+        self._actor_opt_ctrl = build_actor_opt_controller(self._cfg)
 
     def sample_actions(
         self,
@@ -522,6 +1170,12 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
     def can_start_training(self) -> bool:
         return self._replay_buffer.can_sample()
 
+    def set_schedule_env_step(self, env_step: int) -> None:
+        """Propagate train.py environment steps into the A/C sampler (delayed β)."""
+        self._ag_ldc_env_step = int(env_step)
+        if self._scheduled_sampler.enabled:
+            self._scheduled_sampler.set_env_step(int(env_step))
+
     def update(self) -> dict[str, Any]:
         if self._scheduled_sampler.enabled:
             batch = cast(dict[str, torch.Tensor], self._scheduled_sampler.sample())
@@ -554,9 +1208,16 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             do_actor_update=(self._update_step % self._cfg.actor_update_period == 0),
             device=self._device,
             grad_scaler=self._grad_scaler,
+            latent_target_trunk=self._latent_target_trunk,
+            latent_predictor=self._latent_predictor,
+            latent_pred_optimizer=self._latent_pred_optimizer,
+            ag_ldc_mods=self._ag_ldc_mods,
+            ag_ldc_env_step=self._ag_ldc_env_step,
+            ag_ldc_v2_mods=self._ag_ldc_v2_mods,
+            ag_ldc_v2_state=self._ag_ldc_v2_state,
+            actor_opt_ctrl=self._actor_opt_ctrl,
         )
         self._update_step += 1
-
         # Convert tensors to floats
         update_info: dict[str, float] = {}
         for key, value in _update_info.items():
@@ -582,7 +1243,35 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         agent_state: dict[str, Any] = {
             "update_step": self._update_step,
             "grad_scaler_state_dict": self._grad_scaler.state_dict(),
+            "ag_ldc_env_step": self._ag_ldc_env_step,
         }
+        if self._ag_ldc_mods is not None:
+            agent_state["ag_ldc"] = {
+                "predictor": self._ag_ldc_mods.predictor.state_dict(),
+                "target_trunk": self._ag_ldc_mods.target_trunk.state_dict(),
+                "pred_optimizer": self._ag_ldc_mods.pred_optimizer.state_dict(),
+                "r_res": self._ag_ldc_mods.r_res.value,
+                "r_res_n": self._ag_ldc_mods.r_res.n_updates,
+                "r_supp": self._ag_ldc_mods.r_supp.value,
+                "r_supp_n": self._ag_ldc_mods.r_supp.n_updates,
+            }
+        if self._ag_ldc_v2_state is not None:
+            st_v2: dict[str, Any] = {
+                "adv_scale": self._ag_ldc_v2_state.adv_scale.value,
+                "adv_scale_n": self._ag_ldc_v2_state.adv_scale.n_updates,
+                "q_dis_scale": self._ag_ldc_v2_state.q_dis_scale.value,
+                "q_dis_scale_n": self._ag_ldc_v2_state.q_dis_scale.n_updates,
+                "r_supp": self._ag_ldc_v2_state.r_supp.value,
+                "r_supp_n": self._ag_ldc_v2_state.r_supp.n_updates,
+                "actor_update_count": self._ag_ldc_v2_state.actor_update_count,
+            }
+            if self._ag_ldc_v2_mods is not None:
+                st_v2["predictor"] = self._ag_ldc_v2_mods.predictor.state_dict()
+                st_v2["target_trunk"] = self._ag_ldc_v2_mods.target_trunk.state_dict()
+                st_v2["pred_optimizer"] = self._ag_ldc_v2_mods.pred_optimizer.state_dict()
+            agent_state["ag_ldc_v2"] = st_v2
+        if self._actor_opt_ctrl is not None:
+            agent_state["actor_opt"] = self._actor_opt_ctrl.state_dict()
         torch.save(agent_state, os.path.join(path, "agent_state.pt"))
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved checkpoint {self._update_step} at {path}.")
 
@@ -604,6 +1293,37 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             agent_state = torch.load(agent_state_path, map_location=self._device)
             self._update_step = agent_state["update_step"]
             self._grad_scaler.load_state_dict(agent_state["grad_scaler_state_dict"])
+            self._ag_ldc_env_step = int(agent_state.get("ag_ldc_env_step", 0))
+            if self._ag_ldc_mods is not None and "ag_ldc" in agent_state:
+                st = agent_state["ag_ldc"]
+                self._ag_ldc_mods.predictor.load_state_dict(st["predictor"])
+                self._ag_ldc_mods.target_trunk.load_state_dict(st["target_trunk"])
+                self._ag_ldc_mods.pred_optimizer.load_state_dict(st["pred_optimizer"])
+                self._ag_ldc_mods.r_res.value = float(st.get("r_res", self._ag_ldc_mods.r_res.value))
+                self._ag_ldc_mods.r_res.n_updates = int(st.get("r_res_n", 0))
+                self._ag_ldc_mods.r_supp.value = float(st.get("r_supp", self._ag_ldc_mods.r_supp.value))
+                self._ag_ldc_mods.r_supp.n_updates = int(st.get("r_supp_n", 0))
+            if self._ag_ldc_v2_state is not None and "ag_ldc_v2" in agent_state:
+                st2 = agent_state["ag_ldc_v2"]
+                self._ag_ldc_v2_state.adv_scale.value = float(
+                    st2.get("adv_scale", self._ag_ldc_v2_state.adv_scale.value)
+                )
+                self._ag_ldc_v2_state.adv_scale.n_updates = int(st2.get("adv_scale_n", 0))
+                self._ag_ldc_v2_state.q_dis_scale.value = float(
+                    st2.get("q_dis_scale", self._ag_ldc_v2_state.q_dis_scale.value)
+                )
+                self._ag_ldc_v2_state.q_dis_scale.n_updates = int(st2.get("q_dis_scale_n", 0))
+                self._ag_ldc_v2_state.r_supp.value = float(
+                    st2.get("r_supp", self._ag_ldc_v2_state.r_supp.value)
+                )
+                self._ag_ldc_v2_state.r_supp.n_updates = int(st2.get("r_supp_n", 0))
+                self._ag_ldc_v2_state.actor_update_count = int(st2.get("actor_update_count", 0))
+                if self._ag_ldc_v2_mods is not None and "predictor" in st2:
+                    self._ag_ldc_v2_mods.predictor.load_state_dict(st2["predictor"])
+                    self._ag_ldc_v2_mods.target_trunk.load_state_dict(st2["target_trunk"])
+                    self._ag_ldc_v2_mods.pred_optimizer.load_state_dict(st2["pred_optimizer"])
+            if self._actor_opt_ctrl is not None and "actor_opt" in agent_state:
+                self._actor_opt_ctrl.load_state_dict(agent_state["actor_opt"])
 
         if self._cfg.load_reward_normalizer:
             assert self.reward_normalizer is not None

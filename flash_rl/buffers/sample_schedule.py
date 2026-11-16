@@ -5,6 +5,12 @@ HalfCheetah-v4 (seed 0, 1M):
   * + Age-Weighted Sampling β=1  → ~15198
   * + Age-Weighted Sampling β=0.2 → ~15258  (default in configs / run script)
 
+A+C-v2: optional delayed C via age_decay_enable_after_env_steps (hard switch;
+warmup>0 rejected). Defaults (enable_after=0, warmup=0) preserve legacy β from step 0.
+
+Note: A-only (C off) uses torch.randint; C-on with β_eff=0 uses multinomial on a
+uniform vector — distributionally equivalent within pools, not bit-identical RNG.
+
 Temporal-chunk scheduling is not included in this release.
 """
 
@@ -32,15 +38,61 @@ class ScheduleConfig:
     enable_age_weighted_sampling: bool = False
     age_decay_mode: str = "exponential"  # uniform | linear | exponential
     age_scale: float = 100_000.0
-    age_decay_beta: float = 1.0
+    age_decay_beta: float = 0.2
     age_decay_alpha: float = 1.0
     age_linear_q_min: float = 0.05
     uniform_mix: float = 0.1
     min_sampling_weight: Optional[float] = None
     max_sampling_weight: Optional[float] = None
+    # Delayed C (A+C-v2): gate effective β by environment steps. Defaults keep legacy
+    # "use age_decay_beta from step 0" behaviour. Positive warmup is reserved / rejected.
+    age_decay_enable_after_env_steps: int = 0
+    age_decay_warmup_env_steps: int = 0
+
+
+def effective_age_decay_beta(
+    env_step: int,
+    *,
+    enable_age_weighted_sampling: bool,
+    age_decay_beta: float,
+    age_decay_enable_after_env_steps: int,
+    age_decay_warmup_env_steps: int,
+) -> float:
+    """Effective age-decay β for sampling (hard switch only).
+
+    - C disabled → 0.0 (caller should also skip the age-weighted sample path).
+    - env_step < enable_after → 0.0 (C path still used when C is enabled; β=0 ⇒ uniform).
+    - warmup must be 0; positive values are rejected by validate_schedule_config.
+    - else → configured target beta.
+    """
+    if not enable_age_weighted_sampling:
+        return 0.0
+    if int(age_decay_warmup_env_steps) != 0:
+        raise ValueError(
+            "age_decay_warmup_env_steps > 0 is not supported yet "
+            f"(got {age_decay_warmup_env_steps}); use 0 for hard switch"
+        )
+    if int(env_step) < int(age_decay_enable_after_env_steps):
+        return 0.0
+    return float(age_decay_beta)
 
 
 def validate_schedule_config(cfg: ScheduleConfig) -> ScheduleConfig:
+    if cfg.age_decay_enable_after_env_steps < 0:
+        raise ValueError(
+            f"age_decay_enable_after_env_steps must be >= 0, "
+            f"got {cfg.age_decay_enable_after_env_steps}"
+        )
+    if cfg.age_decay_warmup_env_steps < 0:
+        raise ValueError(
+            f"age_decay_warmup_env_steps must be >= 0, got {cfg.age_decay_warmup_env_steps}"
+        )
+    if cfg.age_decay_warmup_env_steps != 0:
+        raise ValueError(
+            "age_decay_warmup_env_steps > 0 is not supported yet "
+            f"(got {cfg.age_decay_warmup_env_steps}); use 0 for hard switch"
+        )
+
     if cfg.enable_fresh_stale_mixing:
         fresh = cfg.fresh_data_ratio
         stale = cfg.stale_data_ratio
@@ -146,6 +198,7 @@ class ScheduledSampler:
         self._slot_birth = torch.full((m,), -1, dtype=torch.int64, device=meta_device)
         self._global_writes = 0
 
+        self._env_step = 0
         self._stats: dict[str, float] = {
             "schedule/fresh_ratio": 0.0,
             "schedule/stale_ratio": 0.0,
@@ -160,10 +213,33 @@ class ScheduledSampler:
             "schedule/unique_frac": 1.0,
             "schedule/fresh_fill_count": 0.0,
             "schedule/stale_fill_count": 0.0,
-            "schedule/age_beta": float(self.cfg.age_decay_beta),
+            "schedule/env_step": 0.0,
+            "schedule/age_beta_target": float(self.cfg.age_decay_beta),
+            "schedule/age_beta": float(
+                effective_age_decay_beta(
+                    0,
+                    enable_age_weighted_sampling=self.cfg.enable_age_weighted_sampling,
+                    age_decay_beta=self.cfg.age_decay_beta,
+                    age_decay_enable_after_env_steps=self.cfg.age_decay_enable_after_env_steps,
+                    age_decay_warmup_env_steps=self.cfg.age_decay_warmup_env_steps,
+                )
+            ),
             "schedule/c_age_enabled": 1.0 if self.cfg.enable_age_weighted_sampling else 0.0,
         }
         self._updates = 0
+
+    def set_env_step(self, env_step: int) -> None:
+        """Set the current environment step used for delayed age-decay β."""
+        self._env_step = int(env_step)
+
+    def effective_beta(self) -> float:
+        return effective_age_decay_beta(
+            self._env_step,
+            enable_age_weighted_sampling=self.cfg.enable_age_weighted_sampling,
+            age_decay_beta=self.cfg.age_decay_beta,
+            age_decay_enable_after_env_steps=self.cfg.age_decay_enable_after_env_steps,
+            age_decay_warmup_env_steps=self.cfg.age_decay_warmup_env_steps,
+        )
 
     def _num(self) -> int:
         return int(self.buffer._num_in_buffer)
@@ -234,7 +310,7 @@ class ScheduledSampler:
             ages=ages,
             mode=self.cfg.age_decay_mode,
             age_scale=float(self.cfg.age_scale),
-            beta=float(self.cfg.age_decay_beta),
+            beta=float(self.effective_beta()),
             alpha=float(self.cfg.age_decay_alpha),
             q_min=float(self.cfg.age_linear_q_min),
             uniform_mix=float(self.cfg.uniform_mix),
@@ -376,7 +452,10 @@ class ScheduledSampler:
         self._stats["schedule/mean_age"] = float(ages.mean().item()) if ages.numel() else 0.0
         self._stats["schedule/unique_frac"] = float(torch.unique(idxs).numel() / max(bs, 1))
         self._stats["schedule/c_age_enabled"] = 1.0 if use_c else 0.0
-        self._stats["schedule/age_beta"] = float(self.cfg.age_decay_beta)
+        beta_eff = float(self.effective_beta())
+        self._stats["schedule/env_step"] = float(self._env_step)
+        self._stats["schedule/age_beta_target"] = float(self.cfg.age_decay_beta)
+        self._stats["schedule/age_beta"] = beta_eff
         self._stats["schedule/target_fresh_ratio"] = float(self.cfg.fresh_data_ratio or 0.0)
         return batch
 

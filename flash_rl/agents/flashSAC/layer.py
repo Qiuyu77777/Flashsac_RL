@@ -141,6 +141,25 @@ class NormalTanhPolicy(nn.Module):
 
         return mean, std
 
+    def log_prob_of_tanh_action(
+        self,
+        x: torch.Tensor,
+        tanh_action: torch.Tensor,
+        training: bool,
+    ) -> torch.Tensor:
+        """Log-density of a tanh-squashed action under the current Gaussian policy.
+
+        Used by AG-LDC v2 AWR. Inverse-tanh with clamp; Jacobian matches `forward`.
+        """
+        mean, std = self.get_mean_and_std(x, training)
+        eps = 1e-6
+        a = tanh_action.clamp(-1.0 + eps, 1.0 - eps)
+        raw_action = 0.5 * (torch.log1p(a) - torch.log1p(-a))  # atanh
+        dist = torch.distributions.Normal(mean, std)
+        log_prob = dist.log_prob(raw_action)  # type: ignore[no-untyped-call]
+        log_prob = log_prob - safe_tanh_log_det_jacobian(raw_action)
+        return log_prob.sum(-1)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -159,7 +178,6 @@ class NormalTanhPolicy(nn.Module):
 
         info: dict[str, torch.Tensor] = {"log_prob": log_prob}
         return tanh_action, info
-
 
 # -------------------------------------
 # Ensembled layers for Double Critic

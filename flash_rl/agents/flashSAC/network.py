@@ -24,34 +24,44 @@ class FlashSACActor(nn.Module):
         action_dim: int,
     ):
         super().__init__()
+        self.hidden_dim = hidden_dim
         self.embedder = FlashSACEmbedder(input_dim=input_dim, hidden_dim=hidden_dim)
         self.encoder = nn.ModuleList([FlashSACBlock(hidden_dim) for _ in range(num_blocks)])
         self.post_norm = UnitRMSNorm(hidden_dim)
         self.predictor = NormalTanhPolicy(hidden_dim=hidden_dim, action_dim=action_dim)
+
+    def encode(self, observations: torch.Tensor, training: bool) -> torch.Tensor:
+        """State latent z = f(s): trunk after post_norm, before policy head."""
+        x = self.embedder(observations, training)
+        for block in self.encoder:
+            x = block(x, training)
+        return self.post_norm(x)
 
     def get_mean_and_std(
         self,
         observations: torch.Tensor,
         training: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = observations
-        x = self.embedder(x, training)
-        for block in self.encoder:
-            x = block(x, training)
-        x = self.post_norm(x)
+        x = self.encode(observations, training)
         mean, std = self.predictor.get_mean_and_std(x, training)
         return mean, std
+
+    def log_prob_of_tanh_action(
+        self,
+        observations: torch.Tensor,
+        tanh_action: torch.Tensor,
+        training: bool,
+    ) -> torch.Tensor:
+        """Evaluate log π(a|s) for a tanh-squashed action (AG-LDC v2 AWR)."""
+        x = self.encode(observations, training)
+        return self.predictor.log_prob_of_tanh_action(x, tanh_action, training)
 
     def forward(
         self,
         observations: torch.Tensor,
         training: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        x = observations
-        x = self.embedder(x, training)
-        for block in self.encoder:
-            x = block(x, training)
-        x = self.post_norm(x)
+        x = self.encode(observations, training)
         actions, info = self.predictor(x, training)
         return actions, info
 

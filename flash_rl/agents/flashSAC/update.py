@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 from torch.amp.grad_scaler import GradScaler
@@ -99,6 +99,9 @@ def update_actor(
     device: torch.device,
     use_amp: bool,
     grad_scaler: Optional[GradScaler],
+    aux_loss_fn: Optional[Callable[..., Any]] = None,
+    enable_grad_diag: bool = False,
+    actor_opt_ctrl: Optional[Any] = None,
 ) -> dict[str, torch.Tensor]:
     """Update actor network.
 
@@ -111,8 +114,14 @@ def update_actor(
         device: Device to use.
         use_amp: Whether to use automatic mixed precision.
         grad_scaler: GradScaler for FP16 AMP.
+        aux_loss_fn: Optional (actions_pi, batch) -> (aux_loss, info_dict)
+            or (aux_loss, info_dict, components) for AG-LDC v2 grad diagnostics.
+        enable_grad_diag: If True and aux returns components, log SAC/aux grad norms.
+        actor_opt_ctrl: Optional Actor-opt controller (AGC/ASS/…). None ⇒ legacy path.
     """
 
+    ag_info: dict[str, float] = {}
+    actor_opt_info: dict[str, float] = {}
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
         actor_obs_all = torch.cat([batch["actor_observation"], batch["actor_next_observation"]], dim=0)  # type: ignore
         actions_all, info = actor(
@@ -138,10 +147,11 @@ def update_actor(
         per_sample = log_probs * temp_value - q
         sample_weight = _batch_sample_weight(batch, per_sample.shape[0], device)
         if sample_weight is None:
-            actor_loss = per_sample.mean()
+            actor_loss_sac = per_sample.mean()
         else:
-            actor_loss = (per_sample * sample_weight).mean()
+            actor_loss_sac = (per_sample * sample_weight).mean()
 
+        actor_loss = actor_loss_sac
         if bc_alpha > 0:
             # https://arxiv.org/abs/2306.02451
             q_abs = torch.abs(q).mean().detach()
@@ -152,35 +162,75 @@ def update_actor(
                 bc_loss = (bc_sq * sample_weight).mean()
             actor_loss = actor_loss + bc_alpha * q_abs * bc_loss
 
+        if aux_loss_fn is not None:
+            aux_result = aux_loss_fn(actions, batch)
+            aux_parts = None
+            if isinstance(aux_result, tuple) and len(aux_result) == 3:
+                aux_loss, ag_info, aux_parts = aux_result
+            else:
+                aux_loss, ag_info = aux_result  # type: ignore[misc]
+            if enable_grad_diag and aux_parts is not None:
+                from flash_rl.agents.flashSAC.ag_ldc_v2 import actor_grad_diagnostics
+
+                ag_info.update(
+                    actor_grad_diagnostics(actor.network, actor_loss_sac, aux_parts)
+                )
+            actor_loss = actor_loss + aux_loss
+
         entropy = -log_probs.mean()
         mean_action = actions.mean()
 
     # Gradient step
     assert actor.optimizer is not None
     actor.optimizer.zero_grad(set_to_none=True)
+    owns_step = bool(
+        actor_opt_ctrl is not None and getattr(actor_opt_ctrl, "owns_optimizer_step", False)
+    )
+    if actor_opt_ctrl is not None and hasattr(actor_opt_ctrl, "set_context"):
+        actor_opt_ctrl.set_context(batch=batch, device=device)
+
     if use_amp:
         assert grad_scaler is not None
         grad_scaler.scale(actor_loss).backward()
-        grad_scaler.step(actor.optimizer)
-        grad_scaler.update()
+        # Unscale before optional grad controllers that read/write .grad
+        if actor_opt_ctrl is not None:
+            grad_scaler.unscale_(actor.optimizer)
+            actor_opt_info.update(actor_opt_ctrl.after_backward(actor))
+        if owns_step:
+            # Formal actor_opt arms use use_amp=false; keep AMP path conservative.
+            actor_opt_info.update(actor_opt_ctrl.run_optimizer_step(actor))
+            grad_scaler.update()
+        else:
+            grad_scaler.step(actor.optimizer)
+            grad_scaler.update()
     else:
         actor_loss.backward()
-        actor.optimizer.step()
+        if actor_opt_ctrl is not None:
+            actor_opt_info.update(actor_opt_ctrl.after_backward(actor))
+        if owns_step:
+            actor_opt_info.update(actor_opt_ctrl.run_optimizer_step(actor))
+        else:
+            actor.optimizer.step()
 
-    # LR scheduler
+    # LR scheduler (LambdaLR overwrites pg['lr'] → clears any temporary ASS/NATR scale)
     if actor.scheduler is not None:
         actor.scheduler.step()
+
+    if actor_opt_ctrl is not None:
+        actor_opt_info.update(actor_opt_ctrl.after_step(actor))
 
     # Weight Normalization
     # NOTE: Make sure you finish all computation before this (e.g., computing info values)
     actor.normalize_parameters()
 
-    update_info = {
+    update_info: dict[str, Any] = {
         "loss": actor_loss,
         "entropy": entropy,
         "mean_action": mean_action,
     }
     update_info = add_prefix_to_keys(update_info, "actor")
+    update_info.update(ag_info)
+    update_info.update(actor_opt_info)
 
     return update_info
 

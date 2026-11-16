@@ -169,3 +169,5 @@ models/**
 .torch_cache/
 .pytest_cache/
 __pycache__/
+# local training logs
+logs/

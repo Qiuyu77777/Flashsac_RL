@@ -444,6 +444,8 @@ class ScheduledSampler:
             idxs = self._uniform_occupied(bs)
 
         batch = self.buffer.sample(sample_idxs=idxs)
+        if use_a:
+            batch["pool_fresh"] = self.physical_ages(idxs) < int(self.cfg.fresh_data_window)
         # Never attach loss weights in this release (sampling-only C).
         batch["sample_weight"] = torch.ones(bs, dtype=torch.float32, device=self.buffer._device)
 

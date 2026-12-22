@@ -193,6 +193,78 @@ def test_none_and_kl_still_build():
     )
 
 
+def test_path_kl_matches_endpoints_and_mean_shift_quadratic():
+    import math
+
+    from flash_rl.agents.flashSAC.actor_opt.kl_calibrated import interpolated_kl
+    from flash_rl.agents.flashSAC.actor_opt.kl_optimal import solve_path_alpha
+
+    mean = torch.randn(16, 6)
+    std = torch.exp(torch.randn(16, 6) * 0.1)
+    dmu = torch.randn(16, 6)
+    u = torch.randn(16, 6) * 0.05
+    mean_full = mean + dmu
+    std_full = std * torch.exp(u)
+    k0 = float(interpolated_kl(mean, std, mean_full, std_full, 0.0))
+    k1 = float(interpolated_kl(mean, std, mean_full, std_full, 1.0))
+    assert abs(k0) < 1e-5
+    assert abs(k1 - pre_tanh_gaussian_kl_mean(mean_full, std_full, mean, std)) < 1e-4
+
+    # Pure mean shift: K(α) = α² K(1), so the solved step is sqrt(δ/K(1)).
+    std_same = std
+    k_shift = float(interpolated_kl(mean, std, mean + dmu, std_same, 1.0))
+    k_half = float(interpolated_kl(mean, std, mean + dmu, std_same, 0.5))
+    assert abs(k_half - 0.25 * k_shift) < 1e-4
+    delta = 0.05
+    alpha = solve_path_alpha(mean, std, mean + dmu, std_same, delta)
+    expect = math.sqrt(delta / k_shift) if k_shift > delta else 1.0
+    assert abs(alpha - expect) < 1e-4
+    landed = float(interpolated_kl(mean, std, mean + dmu, std_same, alpha))
+    assert landed <= delta + 1e-4
+
+
+def test_huge_full_step_solves_below_the_old_floor():
+    """K(1) ~ 1e5. α=1/256 still has K≈1.5. The path solve must go smaller."""
+    import math as _math
+
+    from flash_rl.agents.flashSAC.actor_opt.kl_calibrated import interpolated_kl
+    from flash_rl.agents.flashSAC.actor_opt.kl_optimal import solve_path_alpha
+
+    mean = torch.zeros(8, 4)
+    std = torch.ones(8, 4)
+    # (1/2) * 4 * shift² = 2 shift² = 1e5 ⇒ shift = sqrt(5e4)
+    shift = _math.sqrt(5e4)
+    mean_full = mean + shift
+    delta = 0.05
+    alpha = solve_path_alpha(mean, std, mean_full, std, delta)
+    assert alpha < 1.0 / 256.0
+    landed = float(interpolated_kl(mean, std, mean_full, std, alpha))
+    assert landed <= delta + 1e-3
+    assert alpha > 1e-6
+
+
+def test_kl_optimal_keeps_a_positive_step():
+    from flash_rl.agents.flashSAC.actor_opt.kl_optimal import KLOptimal
+
+    torch.manual_seed(0)
+    actor_net = FlashSACActor(1, 4, 16, 2)
+    opt = torch.optim.Adam(actor_net.parameters(), lr=1e-2)
+    actor = Network(actor_net, optimizer=opt, use_weight_normalization=True)
+    obs = torch.randn(8, 4)
+    loss = actor_net(obs, training=True)[0].pow(2).mean()
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    ctrl = KLOptimal(kl_threshold=1e-8, alpha_floor=1e-6, max_evals=8)
+    ctrl.set_context(batch={"actor_observation": obs}, device=obs.device)
+    ctrl.after_backward(actor)
+    info = ctrl.run_optimizer_step(actor)
+    assert info["actor_opt/alpha"] > 0.0
+    assert info["actor_opt/kl_skipped"] == 0.0
+    built = build_actor_opt_controller(type("C", (), {"actor_opt_method": "kl_optimal"})())
+    assert built.method_name == "kl_optimal"
+    assert built.kl_threshold == 0.05
+
+
 def test_line_search_skip_vs_keep():
     torch.manual_seed(4)
     actor_net = FlashSACActor(1, 4, 16, 2)

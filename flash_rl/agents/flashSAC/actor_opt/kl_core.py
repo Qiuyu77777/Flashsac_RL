@@ -79,8 +79,10 @@ def compute_kl_stats(
     *,
     robust_c: float = 1.0,
     eps: float = 1e-8,
+    kl_vector_fn=None,
 ) -> KLStats:
-    v = pre_tanh_gaussian_kl_vector(mean_new, std_new, mean_old, std_old, eps=eps)
+    fn = pre_tanh_gaussian_kl_vector if kl_vector_fn is None else kl_vector_fn
+    v = fn(mean_new, std_new, mean_old, std_old, eps=eps)
     if not torch.isfinite(v).all():
         return KLStats(
             mean=float("nan"),
@@ -131,6 +133,7 @@ def run_kl_line_search(
     robust_c: float = 1.0,
     also_p95_gate: bool = False,
     p95_mult: float = 3.0,
+    kl_vector_fn=None,
 ) -> KLSearchResult:
     """Adam-safe LR backtracking under a KL budget.
 
@@ -174,7 +177,7 @@ def run_kl_line_search(
         mean_new, std_new = get_actor_mean_std(actor, obs)
         extra_fwd += 1
         stats = compute_kl_stats(
-            mean_new, std_new, old_mean, old_std, robust_c=robust_c
+            mean_new, std_new, old_mean, old_std, robust_c=robust_c, kl_vector_fn=kl_vector_fn
         )
         last_stats = stats
         last_metric = stats.robust if metric == "robust" else stats.mean
@@ -197,7 +200,7 @@ def run_kl_line_search(
             mean_new, std_new = get_actor_mean_std(actor, obs)
             extra_fwd += 1
             last_stats = compute_kl_stats(
-                mean_new, std_new, old_mean, old_std, robust_c=robust_c
+                mean_new, std_new, old_mean, old_std, robust_c=robust_c, kl_vector_fn=kl_vector_fn
             )
             last_metric = 0.0
         # else keep_min_alpha: leave last applied step

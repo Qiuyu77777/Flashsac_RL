@@ -168,11 +168,33 @@ ag_ldc_v2_monitor_size: 256
 ag_ldc_v2_grad_diag_period: 50
 
 ##################################################################################
+# AIOGD Scheme A: global return-priority projection of entropy grads (default off).
+# When true: requires actor_opt_method=kl, use_amp=false, actor_bc_alpha=0,
+# use_compile=false, and no Actor aux loss. Hard-fails otherwise.
+##################################################################################
+aiogd_enabled: false
+# Projection strength when aiogd_enabled. full=historical Scheme A.
+# fixed: η=0.5 on any conflict. adaptive: η=max(0,-cos). severe: η=1 only if cos<-0.5.
+aiogd_mode: full
+# DGAS-SchemeB-Reconstruction. "off" keeps min(Q1, Q2) for the actor.
+# Quoted: unquoted off is boolean false in YAML 1.1.
+dgas_signal: "off"
+dgas_lambda_max: 0.5
+dgas_ema_rho: 0.99
+dgas_eps: 1.0e-6
+
+##################################################################################
 # Actor optimization controllers (step application only). Default none ≡ legacy A+C.
 # Exactly one method: none | agc | ass | kl | natr |
-#   kl_adaptive | kl_backtrack | kl_robust | kl_hybrid
+#   kl_adaptive | kl_backtrack | kl_robust | kl_hybrid | kl_calibrated | kl_optimal
+#   kl_a | kl_b | kl_c
 ##################################################################################
 actor_opt_method: none
+ordered_budget: 0.0
+pool_parity: false
+dual_mode: false
+precision_control: false
+study_warmup: 10000
 actor_opt_agc_ema_decay: 0.05
 actor_opt_agc_kappa: 1.5
 actor_opt_agc_tau_min: 1.0e-3
@@ -192,6 +214,15 @@ actor_opt_kl_threshold: 0.05
 actor_opt_kl_max_tries: 4
 actor_opt_kl_shrink: 0.5
 actor_opt_kl_alpha_min: 0.125
+# Cosine gate on the KL-accepted parameter step. false keeps original KL.
+enable_direction_alignment: false
+dir_beta: 0.7
+dir_min_scale: 0.5
+dir_sharpness: 3.0
+# Actor-only lower-tail CVaR. false keeps the distributional mean, then min.
+enable_cvar_actor_q: false
+cvar_beta: 0.7
+cvar_lambda: 0.4
 # KL-Adapt
 actor_opt_kl_adapt_delta_init: 0.05
 actor_opt_kl_adapt_delta_min: 0.005
@@ -234,6 +265,46 @@ actor_opt_kl_hybrid_hysteresis: 3
 actor_opt_kl_hybrid_max_tries: 4
 actor_opt_kl_hybrid_shrink: 0.5
 actor_opt_kl_hybrid_alpha_min: 0.125
+# KL-Calibrated: δ = clip(λ · EMA[local KL], δ_min, δ_max); α* = sqrt(δ/KL)
+actor_opt_kl_calib_lam: 5.0
+actor_opt_kl_calib_delta_min: 0.025
+actor_opt_kl_calib_delta_max: 0.08
+actor_opt_kl_calib_ema_decay: 0.02
+actor_opt_kl_calib_ema_init: 0.01
+actor_opt_kl_calib_local_kl_max: 1.0
+actor_opt_kl_calib_alpha_min: 0.00390625
+actor_opt_kl_calib_violate_skip: 4.0
+# KL-Optimal: fixed δ, α solves path K(α)=δ, then the real KL is remeasured.
+actor_opt_kl_opt_threshold: 0.05
+actor_opt_kl_opt_alpha_floor: 1.0e-6
+actor_opt_kl_opt_max_evals: 8
+# Scheme A: bottom 90% KL, Fisher step, fixed δ, at most two halvings.
+actor_opt_kl_a_delta: 0.05
+actor_opt_kl_a_alpha_min: 0.05
+actor_opt_kl_a_alpha_min_early: 0.1
+actor_opt_kl_a_early_fraction: 0.05
+actor_opt_kl_a_keep_fraction: 0.90
+actor_opt_kl_a_over_ratio: 1.5
+actor_opt_kl_a_max_halves: 2
+actor_opt_kl_a_eps: 1.0e-8
+actor_opt_kl_a_horizon: 1000000
+# Scheme B: cosine radius corridor. Line search stays the original one.
+actor_opt_kl_b_delta_start: 0.12
+actor_opt_kl_b_delta_end: 0.02
+actor_opt_kl_b_ema_keep: 0.98
+actor_opt_kl_b_ema_scale: 2.5
+actor_opt_kl_b_corridor_low: 0.5
+actor_opt_kl_b_corridor_high: 2.0
+actor_opt_kl_b_horizon: 1000000
+actor_opt_kl_b_max_tries: 4
+actor_opt_kl_b_shrink: 0.5
+actor_opt_kl_b_alpha_min: 0.125
+# Scheme C: Jacobian-weighted KL. Line search stays the original one.
+actor_opt_kl_c_eta: 0.05
+actor_opt_kl_c_threshold: 0.05
+actor_opt_kl_c_max_tries: 4
+actor_opt_kl_c_shrink: 0.5
+actor_opt_kl_c_alpha_min: 0.125
 actor_opt_natr_ema_decay: 0.05
 actor_opt_natr_cos_min: 0.1
 actor_opt_natr_z_max: 2.0
@@ -242,3 +313,96 @@ actor_opt_natr_shrink: 0.5
 actor_opt_natr_recover: 1.1
 actor_opt_natr_warmup_updates: 100
 actor_opt_natr_norm_floor: 1.0e-8
+
+##################################################################################
+# Rollout / experience-quality evaluation (innovation 3). Default none.
+# Exactly one method per run:
+#   none | rollout_similarity | rollout_q_consistency |
+#   rollout_reducible_loss | rollout_compound_nstep
+# Weights use critic_weight only (Actor / A+C sample_weight untouched).
+##################################################################################
+rollout_eval_method: none
+rollout_eval_w_min: 0.2
+rollout_eval_w_max: 2.0
+rollout_sim_hidden: 256
+rollout_sim_emb: 64
+rollout_sim_lr: 3.0e-4
+rollout_sim_temperature: 0.1
+rollout_sim_temporal_window: 5
+rollout_qc_disagree_scale: 1.0
+rollout_qc_td_scale: 1.0
+rollout_qc_ema_decay: 0.05
+rollout_rl_ema_decay: 0.1
+rollout_nstep_max_n: 3
+rollout_nstep_mix_lambda: 0.5
+
+##################################################################################
+# Rollout exploration (innovation 3 rewrite). Default none.
+# Exactly one method per run (independent of rollout_eval_*):
+#   none | rollout_tce | rollout_parameter_noise |
+#   rollout_q_uncertainty | rollout_return_feedback |
+#   rollout_sder | rollout_lcer
+# SDER/LCER replace ζ (do not stack). Others may compose with ζ.
+# Affects training sample_actions only; eval uses unperturbed Actor.
+##################################################################################
+rollout_explore_method: none
+rollout_tce_num_basis: 4
+rollout_tce_noise_scale: 0.15
+rollout_tce_max_pre_tanh: 0.5
+rollout_pn_initial_stddev: 0.05
+rollout_pn_desired_distance: 0.1
+rollout_pn_stddev_min: 1.0e-4
+rollout_pn_stddev_max: 0.5
+rollout_pn_adapt_factor: 1.05
+rollout_qu_base_scale: 0.1
+rollout_qu_scale_min: 0.02
+rollout_qu_scale_max: 0.4
+rollout_qu_max_pre_tanh: 0.5
+rollout_qu_ema_decay: 0.05
+rollout_rf_scale_init: 0.12
+rollout_rf_scale_min: 0.02
+rollout_rf_scale_max: 0.35
+rollout_rf_scale_conservative: 0.08
+rollout_rf_short_ema: 0.2
+rollout_rf_long_ema: 0.02
+rollout_rf_improve_eps: 50.0
+rollout_rf_stall_eps: 20.0
+rollout_rf_degrade_eps: 100.0
+rollout_rf_max_rel_change: 0.05
+rollout_rf_hysteresis: 3
+rollout_rf_max_pre_tanh: 0.5
+rollout_sder_refresh_period: 4
+rollout_sder_scale_min: 0.25
+rollout_sder_scale_max: 4.0
+rollout_lcer_alpha: 0.25
+rollout_lcer_refresh_period: 4
+rollout_lcer_scale_min: 0.25
+rollout_lcer_scale_max: 4.0
+
+##################################################################################
+# Critic update budget scheduling (innovation 3). Default none.
+# none | critic_budget_e0_fixed075 | critic_budget_e1_dbr_etcu |
+# critic_budget_e2_dccg | critic_budget_e3_abac
+# Only schedules Critic optimizer.step (0/1/2). EMA once per agent.update.
+# Does not change A+C, KL, Actor, Temperature, Critic loss, or Bellman target.
+##################################################################################
+critic_budget_method: none
+critic_budget_warmup_updates: 10000
+critic_budget_ema_decay: 0.1
+critic_budget_history_window: 8
+critic_budget_low_quantile: 0.30
+critic_budget_high_quantile: 0.70
+critic_budget_plateau_relative_tolerance: 0.01
+critic_budget_plateau_patience: 3
+critic_budget_target_update_ratio: 0.75
+critic_budget_max_consecutive_skips: 1
+critic_budget_force_update_on_actor_step: true
+critic_budget_token_income: 0.75
+critic_budget_token_max: 2.0
+
+early_start: 30000
+early_lr_end: 0
+early_kl_end: 0
+early_kl_floor: 0.05
+early_entropy_end: 0
+early_fixed: false

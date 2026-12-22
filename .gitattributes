@@ -1,0 +1,6 @@
+# Preserve exact historical source bytes on checkouts with autocrlf.
+flash_rl/** -text
+configs/** -text
+tests/** -text
+train.py -text
+pyproject.toml -text

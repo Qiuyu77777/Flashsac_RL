@@ -115,8 +115,32 @@ def run(args: argparse.Namespace) -> None:
     transition: Optional[dict[str, Tensor]] = None
     update_counter = 0
     update_info = {}
+    # Trajectory metadata for innovation-3 (episode boundaries / n-step look-ahead).
+    # Does not change transition semantics — optional fields consumed by buffer when present.
+    episode_ids = np.zeros((cfg.num_train_envs,), dtype=np.int64)
+    timesteps = np.zeros((cfg.num_train_envs,), dtype=np.int64)
+    next_episode_id = int(cfg.num_train_envs)  # fresh ids after reset episodes 0..n-1
 
-    for interaction_step in tqdm.tqdm(range(1, int(cfg.num_interaction_steps + 1)), smoothing=0.1, mininterval=0.5):
+    # Resume: continue after checkpoint at start_interaction_step (inclusive already trained).
+    start_step = int(getattr(cfg, "start_interaction_step", 0) or 0)
+    total_steps = int(cfg.num_interaction_steps)
+    if start_step < 0:
+        raise ValueError(f"start_interaction_step must be >= 0, got {start_step}")
+    if start_step >= total_steps:
+        print(f"[resume] start_interaction_step={start_step} >= num_interaction_steps={total_steps}; nothing to do.")
+        train_env.close()
+        eval_env.close()
+        record_env.close()
+        return
+    if start_step > 0:
+        print(
+            f"[resume] continuing from interaction_step={start_step + 1} "
+            f"to {total_steps} (loaded checkpoint at step{start_step})"
+        )
+
+    for interaction_step in tqdm.tqdm(
+        range(start_step + 1, total_steps + 1), smoothing=0.1, mininterval=0.5
+    ):
         # using env steps simplifies the comparison with the performance reported in the paper.
         env_step = interaction_step * cfg.num_train_envs
 
@@ -137,6 +161,7 @@ def run(args: argparse.Namespace) -> None:
         if "episode_info" in env_infos:
             logger.update_metric(**env_infos["episode_info"])
 
+        env_ids = np.arange(cfg.num_train_envs, dtype=np.int64)
         transition = {
             "observation": observations,
             "action": actions,
@@ -144,8 +169,19 @@ def run(args: argparse.Namespace) -> None:
             "terminated": terminateds,
             "truncated": truncateds,
             "next_observation": next_buffer_observations,
+            "episode_id": episode_ids.copy(),
+            "timestep": timesteps.copy(),
+            "env_id": env_ids,
         }
         agent.process_transition(transition)
+        # Advance traj counters after the written transition.
+        for env_idx in range(cfg.num_train_envs):
+            if terminateds[env_idx] or truncateds[env_idx]:
+                episode_ids[env_idx] = next_episode_id
+                next_episode_id += 1
+                timesteps[env_idx] = 0
+            else:
+                timesteps[env_idx] += 1
         transition["next_observation"] = next_observations
         observations = next_observations
 

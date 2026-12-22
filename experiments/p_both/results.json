@@ -1,0 +1,31 @@
+{
+  "environment": "HalfCheetah-v4",
+  "steps": 1000000,
+  "episodes_per_eval": 50,
+  "metric": "last avg_return at 1000000",
+  "mean": 15533.44921875,
+  "sample_std": 163.74570582051834,
+  "runs": [
+    {
+      "seed": 0,
+      "final": 15645.3916015625,
+      "late_mean": 15410.689127604166,
+      "actor_sha256": "6a3119d27e0545a652f8b3f54da31af75e0c92771ba3861c24bdfd7cd34e022e",
+      "event_sha256": "2ada5943ccaea39bd4569028a201537d99cbb01a16695ceb128c7e638c792b00"
+    },
+    {
+      "seed": 1,
+      "final": 15609.44140625,
+      "late_mean": 15574.955078125,
+      "actor_sha256": "db22e2fcce44c66361c7b2c219c0a641545a2df1f61767658b3b71ea81966653",
+      "event_sha256": "e2bb35b4ce8f029a9b4af79a3da2c3a9c9b6f27f5a43717c9252bc7cae705534"
+    },
+    {
+      "seed": 2,
+      "final": 15345.5146484375,
+      "late_mean": 15276.3603515625,
+      "actor_sha256": "50fb8113a6134b13bae3df8ee2006e3d4f326499cfffa08dc7f984a77fd579df",
+      "event_sha256": "f27b7602c57e4ab0d787164ea94598e4edf530223fd922c113d2936ac42d8071"
+    }
+  ]
+}

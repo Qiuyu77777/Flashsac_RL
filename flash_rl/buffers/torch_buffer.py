@@ -89,6 +89,11 @@ class TorchUniformBuffer(BaseBuffer):
         self._rewards = torch.empty((m,), dtype=torch.float32, device=self._device, pin_memory=pin)
         self._terminateds = torch.empty((m,), dtype=torch.float32, device=self._device, pin_memory=pin)
         self._truncateds = torch.empty((m,), dtype=torch.float32, device=self._device, pin_memory=pin)
+        # Optional trajectory metadata (does not change transition semantics).
+        self._episode_ids = torch.zeros((m,), dtype=torch.int64, device=self._device)
+        self._timesteps = torch.zeros((m,), dtype=torch.int64, device=self._device)
+        self._env_ids = torch.zeros((m,), dtype=torch.int64, device=self._device)
+        self._write_gens = torch.zeros((m,), dtype=torch.int64, device=self._device)
 
         self._n_step_transitions: deque[dict[str, Any]] = deque(maxlen=self._n_step)
         self._num_in_buffer = 0
@@ -160,6 +165,25 @@ class TorchUniformBuffer(BaseBuffer):
             self._terminateds[idxs] = n_step_prev_transition["terminated"].to(self._terminateds.dtype)
             self._truncateds[idxs] = n_step_prev_transition["truncated"].to(self._truncateds.dtype)
 
+            # Bump write generation on overwrite; store traj meta when provided.
+            if isinstance(idxs, slice):
+                gen_view = self._write_gens[idxs]
+                self._write_gens[idxs] = gen_view + 1
+                if "episode_id" in n_step_prev_transition:
+                    self._episode_ids[idxs] = n_step_prev_transition["episode_id"].to(torch.int64).reshape(-1)
+                if "timestep" in n_step_prev_transition:
+                    self._timesteps[idxs] = n_step_prev_transition["timestep"].to(torch.int64).reshape(-1)
+                if "env_id" in n_step_prev_transition:
+                    self._env_ids[idxs] = n_step_prev_transition["env_id"].to(torch.int64).reshape(-1)
+            else:
+                self._write_gens[idxs] = self._write_gens[idxs] + 1
+                if "episode_id" in n_step_prev_transition:
+                    self._episode_ids[idxs] = n_step_prev_transition["episode_id"].to(torch.int64).reshape(-1)
+                if "timestep" in n_step_prev_transition:
+                    self._timesteps[idxs] = n_step_prev_transition["timestep"].to(torch.int64).reshape(-1)
+                if "env_id" in n_step_prev_transition:
+                    self._env_ids[idxs] = n_step_prev_transition["env_id"].to(torch.int64).reshape(-1)
+
             self._num_in_buffer = min(self._num_in_buffer + add_batch_size, self._max_length)
             self._current_idx = (self._current_idx + add_batch_size) % self._max_length
 
@@ -179,6 +203,13 @@ class TorchUniformBuffer(BaseBuffer):
         batch["terminated"] = self._terminateds[idxs]
         batch["truncated"] = self._truncateds[idxs]
         batch["next_observation"] = self._next_observations[idxs]
+        batch["buffer_idx"] = idxs.long() if isinstance(idxs, torch.Tensor) else torch.as_tensor(
+            idxs, device=self._device, dtype=torch.long
+        )
+        batch["episode_id"] = self._episode_ids[idxs]
+        batch["timestep"] = self._timesteps[idxs]
+        batch["env_id"] = self._env_ids[idxs]
+        batch["write_gen"] = self._write_gens[idxs]
 
         return batch
 

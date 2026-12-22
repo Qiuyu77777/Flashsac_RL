@@ -1,3 +1,11 @@
+## A+C + original KL + p_both · HalfCheetah-v4
+
+[复现实验与三种子结果](experiments/p_both/README.md) · [Evaluation history](experiments/p_both/evaluations.csv) · [Recorded settings](experiments/p_both/seed0.json)
+
+The archived runs achieved a mean final return of **15533.45 ± 163.75** (sample standard deviation, seeds 0–2, one million environment steps). Run `python run_p_both.py --check` to verify the archive or `python run_p_both.py --seed 0` to train with the recorded settings.
+
+---
+
 <h1><img src="docs/images/icon/flashsac_logo.svg" alt="FlasahSAC" height="60"></h1>
 
 Official implementation of 

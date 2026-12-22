@@ -12,6 +12,8 @@ logger_type: 'tensorboard'  # ['wandb','tensorboard']
 save_path: 'models/${group_name}/${exp_name}/${env.env_name}/seed${seed}-TIMESTAMP'
 agent_load_path: null
 buffer_load_path: null
+# 0 ⇒ start from interaction_step=1. Set to N to resume after a checkpoint at stepN.
+start_interaction_step: 0
 
 ##################################################################################
 # Environment

@@ -36,6 +36,9 @@ from flash_rl.agents.flashSAC.ag_ldc_v2 import (
     update_predictor_v2,
 )
 from flash_rl.agents.flashSAC.actor_opt import build_actor_opt_controller
+from flash_rl.agents.flashSAC.critic_budget import build_critic_budget_controller
+from flash_rl.agents.flashSAC.rollout_eval import build_rollout_eval_controller
+from flash_rl.agents.flashSAC.rollout_explore import build_rollout_explore_controller
 from flash_rl.agents.flashSAC.latent_constraint import (
     FlashSACActorTrunk,
     LatentDynamicsPredictor,
@@ -63,6 +66,7 @@ from flash_rl.agents.flashSAC.update import (
 )
 from flash_rl.agents.utils.network import Network
 from flash_rl.agents.utils.reward_normalization import RewardNormalizer
+from . import early
 from flash_rl.agents.utils.scheduler import warmup_cosine_decay_scheduler
 from flash_rl.buffers.sample_schedule import ScheduleConfig, ScheduledSampler
 from flash_rl.buffers.torch_buffer import TorchUniformBuffer
@@ -226,9 +230,33 @@ class FlashSACConfig:
     ag_ldc_v2_monitor_size: int = 256
     ag_ldc_v2_grad_diag_period: int = 50  # actor updates; 0 = disable
 
+    # ----- AIOGD Scheme A (global return-priority projection; default off) -----
+    # Requires: actor_opt_method=kl, use_amp=false, actor_bc_alpha=0, use_compile=false,
+    # and aux_loss_fn is None at runtime. No silent fallback.
+    aiogd_enabled: bool = False
+    # full | fixed | adaptive | severe. Ignored when aiogd_enabled is false.
+    aiogd_mode: str = "full"
+    # DGAS-SchemeB-Reconstruction. off = original min-Q actor.
+    # rel | abs | ema | calibrated select only the disagreement signal.
+    dgas_signal: str = "off"
+    dgas_lambda_max: float = 0.5
+    dgas_ema_rho: float = 0.99
+    dgas_eps: float = 1.0e-6
+
     # ----- Actor optimization controllers (default off; does not change SAC loss) -----
     # method: none | agc | ass | kl | natr  (exactly one; no fusion by default)
     actor_opt_method: str = "none"
+    ordered_budget: float = 0.0
+    pool_parity: bool = False
+    dual_mode: bool = False
+    precision_control: bool = False
+    early_start: int = 30000
+    early_lr_end: int = 0
+    early_kl_end: int = 0
+    early_kl_floor: float = 0.05
+    early_entropy_end: int = 0
+    early_fixed: bool = False
+    study_warmup: int = 10000
     actor_opt_agc_ema_decay: float = 0.05
     actor_opt_agc_kappa: float = 1.5
     actor_opt_agc_tau_min: float = 1.0e-3
@@ -249,6 +277,15 @@ class FlashSACConfig:
     actor_opt_kl_max_tries: int = 4
     actor_opt_kl_shrink: float = 0.5
     actor_opt_kl_alpha_min: float = 0.125
+    # Direction gate after the original KL step. Off leaves A+C+KL unchanged.
+    enable_direction_alignment: bool = False
+    dir_beta: float = 0.7
+    dir_min_scale: float = 0.5
+    dir_sharpness: float = 3.0
+    # Lower-tail CVaR mix used only as the actor's scalar Q. Off keeps Q_min.
+    enable_cvar_actor_q: bool = False
+    cvar_beta: float = 0.7
+    cvar_lambda: float = 0.4
     # KL-Adapt
     actor_opt_kl_adapt_delta_init: float = 0.05
     actor_opt_kl_adapt_delta_min: float = 0.005
@@ -291,6 +328,43 @@ class FlashSACConfig:
     actor_opt_kl_hybrid_max_tries: int = 4
     actor_opt_kl_hybrid_shrink: float = 0.5
     actor_opt_kl_hybrid_alpha_min: float = 0.125
+    # KL-Calibrated (scale-free quadratic projection; original kl unchanged)
+    actor_opt_kl_calib_lam: float = 5.0
+    actor_opt_kl_calib_delta_min: float = 0.025
+    actor_opt_kl_calib_delta_max: float = 0.08
+    actor_opt_kl_calib_ema_decay: float = 0.02
+    actor_opt_kl_calib_ema_init: float = 0.01
+    actor_opt_kl_calib_local_kl_max: float = 1.0
+    actor_opt_kl_calib_alpha_min: float = 1.0 / 256.0
+    actor_opt_kl_calib_violate_skip: float = 4.0
+    # KL-Optimal and schemes A/B/C. Present so the YAML keys load.
+    actor_opt_kl_opt_threshold: float = 0.05
+    actor_opt_kl_opt_alpha_floor: float = 1.0e-6
+    actor_opt_kl_opt_max_evals: int = 8
+    actor_opt_kl_a_delta: float = 0.05
+    actor_opt_kl_a_alpha_min: float = 0.05
+    actor_opt_kl_a_alpha_min_early: float = 0.1
+    actor_opt_kl_a_early_fraction: float = 0.05
+    actor_opt_kl_a_keep_fraction: float = 0.90
+    actor_opt_kl_a_over_ratio: float = 1.5
+    actor_opt_kl_a_max_halves: int = 2
+    actor_opt_kl_a_eps: float = 1.0e-8
+    actor_opt_kl_a_horizon: int = 1_000_000
+    actor_opt_kl_b_delta_start: float = 0.12
+    actor_opt_kl_b_delta_end: float = 0.02
+    actor_opt_kl_b_ema_keep: float = 0.98
+    actor_opt_kl_b_ema_scale: float = 2.5
+    actor_opt_kl_b_corridor_low: float = 0.5
+    actor_opt_kl_b_corridor_high: float = 2.0
+    actor_opt_kl_b_horizon: int = 1_000_000
+    actor_opt_kl_b_max_tries: int = 4
+    actor_opt_kl_b_shrink: float = 0.5
+    actor_opt_kl_b_alpha_min: float = 0.125
+    actor_opt_kl_c_eta: float = 0.05
+    actor_opt_kl_c_threshold: float = 0.05
+    actor_opt_kl_c_max_tries: int = 4
+    actor_opt_kl_c_shrink: float = 0.5
+    actor_opt_kl_c_alpha_min: float = 0.125
     # NATR (light)
     actor_opt_natr_ema_decay: float = 0.05
     actor_opt_natr_cos_min: float = 0.1
@@ -300,6 +374,79 @@ class FlashSACConfig:
     actor_opt_natr_recover: float = 1.1
     actor_opt_natr_warmup_updates: int = 100
     actor_opt_natr_norm_floor: float = 1.0e-8
+
+    # ----- Rollout / experience-quality evaluation (innovation 3; default off) -----
+    # none | rollout_similarity | rollout_q_consistency | rollout_reducible_loss | rollout_compound_nstep
+    rollout_eval_method: str = "none"
+    rollout_eval_w_min: float = 0.2
+    rollout_eval_w_max: float = 2.0
+    rollout_sim_hidden: int = 256
+    rollout_sim_emb: int = 64
+    rollout_sim_lr: float = 3.0e-4
+    rollout_sim_temperature: float = 0.1
+    rollout_sim_temporal_window: int = 5
+    rollout_qc_disagree_scale: float = 1.0
+    rollout_qc_td_scale: float = 1.0
+    rollout_qc_ema_decay: float = 0.05
+    rollout_rl_ema_decay: float = 0.1
+    rollout_nstep_max_n: int = 3
+    rollout_nstep_mix_lambda: float = 0.5
+
+    # ----- Rollout exploration (innovation 3 rewrite; default off) -----
+    # none | rollout_tce | rollout_parameter_noise | rollout_q_uncertainty | rollout_return_feedback
+    # Mutates executed actions only; never Actor/Critic losses or Bellman targets.
+    rollout_explore_method: str = "none"
+    rollout_tce_num_basis: int = 4
+    rollout_tce_noise_scale: float = 0.15
+    rollout_tce_max_pre_tanh: float = 0.5
+    rollout_pn_initial_stddev: float = 0.05
+    rollout_pn_desired_distance: float = 0.1
+    rollout_pn_stddev_min: float = 1.0e-4
+    rollout_pn_stddev_max: float = 0.5
+    rollout_pn_adapt_factor: float = 1.05
+    rollout_qu_base_scale: float = 0.1
+    rollout_qu_scale_min: float = 0.02
+    rollout_qu_scale_max: float = 0.4
+    rollout_qu_max_pre_tanh: float = 0.5
+    rollout_qu_ema_decay: float = 0.05
+    rollout_rf_scale_init: float = 0.12
+    rollout_rf_scale_min: float = 0.02
+    rollout_rf_scale_max: float = 0.35
+    rollout_rf_scale_conservative: float = 0.08
+    rollout_rf_short_ema: float = 0.2
+    rollout_rf_long_ema: float = 0.02
+    rollout_rf_improve_eps: float = 50.0
+    rollout_rf_stall_eps: float = 20.0
+    rollout_rf_degrade_eps: float = 100.0
+    rollout_rf_max_rel_change: float = 0.05
+    rollout_rf_hysteresis: int = 3
+    rollout_rf_max_pre_tanh: float = 0.5
+    # SDER / LCER (ζ-replacement; v3)
+    rollout_sder_refresh_period: int = 4
+    rollout_sder_scale_min: float = 0.25
+    rollout_sder_scale_max: float = 4.0
+    rollout_lcer_alpha: float = 0.25
+    rollout_lcer_refresh_period: int = 4
+    rollout_lcer_scale_min: float = 0.25
+    rollout_lcer_scale_max: float = 4.0
+
+    # ----- Critic update budget scheduling (innovation 3; default off) -----
+    # none | critic_budget_e0_fixed075 | critic_budget_e1_dbr_etcu |
+    # critic_budget_e2_dccg | critic_budget_e3_abac
+    # Only changes Critic optimizer.step count (0/1/2). EMA once per agent.update.
+    critic_budget_method: str = "none"
+    critic_budget_warmup_updates: int = 10000
+    critic_budget_ema_decay: float = 0.1
+    critic_budget_history_window: int = 8
+    critic_budget_low_quantile: float = 0.30
+    critic_budget_high_quantile: float = 0.70
+    critic_budget_plateau_relative_tolerance: float = 0.01
+    critic_budget_plateau_patience: int = 3
+    critic_budget_target_update_ratio: float = 0.75
+    critic_budget_max_consecutive_skips: int = 1
+    critic_budget_force_update_on_actor_step: bool = True
+    critic_budget_token_income: float = 0.75
+    critic_budget_token_max: float = 2.0
 
 
 def _resolve_ag_ldc_v2_arms(cfg: FlashSACConfig) -> tuple[bool, bool, bool, bool]:
@@ -349,9 +496,10 @@ def _init_flashsac_networks(
 
     use_fused = device.type == "cuda" and torch.cuda.is_available()
     actor_optimizer = optim.Adam(actor_net.parameters(), lr=cfg.learning_rate_peak, fused=use_fused)
+    early.check(cfg)
     actor_scheduler = torch.optim.lr_scheduler.LambdaLR(
         actor_optimizer,
-        lr_lambda=lambda step: warmup_cosine_decay_lr(step) / cfg.learning_rate_peak,
+        lr_lambda=lambda step: early.policy_lr(step,cfg,warmup_cosine_decay_lr) / cfg.learning_rate_peak,
     )
     actor = Network(
         network=actor_net,
@@ -530,10 +678,18 @@ def _update_networks(
     ag_ldc_v2_mods: Optional[AGLDCv2Modules] = None,
     ag_ldc_v2_state: Optional[AGLDCv2State] = None,
     actor_opt_ctrl: Optional[Any] = None,
+    rollout_eval_ctrl: Optional[Any] = None,
+    replay_buffer: Optional[Any] = None,
+    critic_budget_ctrl: Optional[Any] = None,
+    resample_batch_fn: Optional[Any] = None,
+    update_step: int = 0,
+    dgas_state: Optional[Any] = None,
 ) -> dict[str, torch.Tensor]:
     latent_info: dict[str, float] = {}
     ag_info: dict[str, float] = {}
     ag_v2_info: dict[str, float] = {}
+    rollout_info: dict[str, float] = {}
+    budget_info: dict[str, float] = {}
 
     if ag_ldc_enabled(cfg) and (cfg.enable_latent_predictor or cfg.enable_latent_constraint):
         raise RuntimeError("AG-LDC and old latent constraint/predictor must not be enabled together")
@@ -757,7 +913,7 @@ def _update_networks(
             old_snap = snapshot_actor_params(actor.network)
             latent_overhead_s += time.perf_counter() - t0
 
-        # Update actor (SAC + optional AG-LDC aux)
+        # Update actor (SAC + optional AG-LDC aux; optional AIOGD Scheme A)
         actor_info = update_actor(
             actor=actor,
             critic=critic,
@@ -770,6 +926,13 @@ def _update_networks(
             aux_loss_fn=aux_fn_final,
             enable_grad_diag=bool(enable_grad_diag_v2),
             actor_opt_ctrl=actor_opt_ctrl,
+            aiogd_enabled=bool(cfg.aiogd_enabled),
+            use_compile=bool(cfg.use_compile),
+            aiogd_mode=str(getattr(cfg, "aiogd_mode", "full")),
+            dgas_state=dgas_state,
+            enable_cvar_actor_q=bool(getattr(cfg, "enable_cvar_actor_q", False)),
+            cvar_beta=float(getattr(cfg, "cvar_beta", 0.7)),
+            cvar_lambda=float(getattr(cfg, "cvar_lambda", 0.4)),
         )
         if use_ag_v2 and ag_ldc_v2_state is not None:
             ag_ldc_v2_state.actor_update_count += 1
@@ -799,36 +962,106 @@ def _update_networks(
             ema_update_actor_trunk(actor.network, latent_target_trunk, cfg.latent_ema_tau)
             latent_overhead_s += time.perf_counter() - t1
 
+        # The inherited Precision signal is measured at the pre-Adam snapshot.
+        shift=early.entropy_shift(ag_ldc_env_step,actor_info.get("precision/shift",0.),cfg)
+        actor_info["early/applied_shift"]=shift
+        actor_info["early/target_entropy"]=cfg.temp_target_entropy-shift
         # Update temperature
         temperature_info = update_temperature(
             temperature=temperature,
             entropy=actor_info["actor/entropy"],
-            target_entropy=cfg.temp_target_entropy,
+            target_entropy=cfg.temp_target_entropy - shift,
         )
     else:
         actor_info = {}
         temperature_info = {}
 
-    # Update critic
-    critic_info = update_critic(
-        actor=actor,  # updated
-        critic=critic,
-        target_critic=target_critic,
-        temperature=temperature,  # updated
-        batch=batch,  # type: ignore
-        min_v=cfg.critic_min_v,
-        max_v=cfg.critic_max_v,
-        num_bins=cfg.critic_num_bins,
-        gamma=cfg.gamma,
-        n_step=cfg.n_step,
-        device=device,
-        use_amp=cfg.use_amp,
-        grad_scaler=grad_scaler,
-    )
+    # Critic budget scheduling (default none ⇒ exactly 1 critic step, identical path).
+    # EMA remains exactly once per agent.update() regardless of 0/1/2 critic steps.
+    n_critic = 1
+    if critic_budget_ctrl is not None:
+        n_critic, budget_info = critic_budget_ctrl.plan(
+            do_actor_update=do_actor_update,
+            update_step=int(update_step),
+        )
+        n_critic = int(max(0, min(2, n_critic)))
 
+    critic_info: dict[str, torch.Tensor] = {}
+    for crit_i in range(n_critic):
+        if crit_i == 0:
+            crit_batch = batch
+        else:
+            if resample_batch_fn is None:
+                raise RuntimeError("E3/double critic step requires resample_batch_fn")
+            crit_batch = resample_batch_fn()
+
+        # Innovation 3: experience-quality evaluation → Critic-only weights / n-step compound.
+        if rollout_eval_ctrl is not None:
+            rollout_info.update(
+                rollout_eval_ctrl.before_critic(
+                    crit_batch,  # type: ignore[arg-type]
+                    critic=critic,
+                    target_critic=target_critic,
+                    actor=actor,
+                    temperature=temperature,
+                    buffer=replay_buffer,
+                    device=device,
+                    gamma=cfg.gamma,
+                    n_step=cfg.n_step,
+                    min_v=cfg.critic_min_v,
+                    max_v=cfg.critic_max_v,
+                    num_bins=cfg.critic_num_bins,
+                )
+            )
+
+        step_info = update_critic(
+            ordered_budget=cfg.ordered_budget,
+            actor=actor,  # updated
+            critic=critic,
+            target_critic=target_critic,
+            temperature=temperature,  # updated
+            batch=crit_batch,  # type: ignore
+            min_v=cfg.critic_min_v,
+            max_v=cfg.critic_max_v,
+            num_bins=cfg.critic_num_bins,
+            gamma=cfg.gamma,
+            n_step=cfg.n_step,
+            device=device,
+            use_amp=cfg.use_amp,
+            grad_scaler=grad_scaler,
+        )
+        critic_info = step_info  # last step wins for logged critic/*
+        if dgas_state is not None and "critic/D_mean" in step_info:
+            dgas_state.observe_td(float(step_info["critic/D_mean"]))
+        if critic_budget_ctrl is not None:
+            critic_budget_ctrl.observe(step_info)
+
+        if rollout_eval_ctrl is not None:
+            ce_ps = crit_batch.get("critic_ce_per_sample")  # type: ignore[assignment]
+            rollout_info.update(
+                rollout_eval_ctrl.after_critic(
+                    crit_batch,  # type: ignore[arg-type]
+                    per_sample_ce=ce_ps if isinstance(ce_ps, torch.Tensor) else None,
+                )
+            )
+
+    if n_critic == 0:
+        # Keep keys present for logging when skipped.
+        critic_info = {
+            "critic/loss": torch.tensor(0.0, device=device),
+            "critic/max_entropy_bonus": torch.tensor(0.0, device=device),
+        }
+
+    # Original EMA call site: exactly once per agent.update() (never deleted / never doubled).
     target_critic_info = update_target_network(
         target_network=target_critic,
     )
+    if critic_budget_ctrl is not None:
+        critic_budget_ctrl.on_ema()
+        if hasattr(critic_budget_ctrl, "tracker"):
+            budget_info = {**budget_info, **critic_budget_ctrl.tracker.stats()}
+        if hasattr(critic_budget_ctrl, "residual"):
+            budget_info = {**budget_info, **critic_budget_ctrl.residual.stats()}
 
     # Predictor-only: encode / train / log AFTER full SAC step (Actor/Critic Adam path ≡ base).
     if use_pred_only and do_actor_update:
@@ -894,6 +1127,8 @@ def _update_networks(
         **latent_info,
         **ag_info,
         **ag_v2_info,
+        **rollout_info,
+        **budget_info,
     }
 
     return update_info
@@ -1111,6 +1346,45 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         # Actor-opt controller (None when method=none ⇒ identical update_actor path).
         self._actor_opt_ctrl = build_actor_opt_controller(self._cfg)
+        from flash_rl.agents.flashSAC.dgas import DGASState, normalize_dgas_signal
+
+        signal = normalize_dgas_signal(getattr(self._cfg, "dgas_signal", "off"))
+        if signal is None:
+            self._dgas_state = None
+        else:
+            self._dgas_state = DGASState(
+                signal,
+                lambda_max=float(getattr(self._cfg, "dgas_lambda_max", 0.5)),
+                ema_rho=float(getattr(self._cfg, "dgas_ema_rho", 0.99)),
+                eps=float(getattr(self._cfg, "dgas_eps", 1e-6)),
+            )
+
+        # AIOGD Scheme A: hard-fail incompatible configs at init (no silent degrade).
+        if self._cfg.aiogd_enabled:
+            from flash_rl.agents.flashSAC.aiogd import validate_aiogd_config
+
+            validate_aiogd_config(self._cfg)
+
+        # Rollout / experience-quality evaluation (legacy critic schemes; None when method=none).
+        self._rollout_eval_ctrl = build_rollout_eval_controller(
+            self._cfg,
+            obs_dim=self._critic_observation_dim,
+            act_dim=self._action_dim,
+            device=self._device,
+        )
+
+        # Rollout exploration (innovation 3 rewrite; None when method=none).
+        self._rollout_explore_ctrl = build_rollout_explore_controller(
+            self._cfg,
+            action_dim=self._action_dim,
+            device=self._device,
+            actor_module=self._actor.network,
+            hidden_dim=int(self._cfg.actor_hidden_dim),
+        )
+        self._last_rollout_explore_stats: dict[str, float] = {}
+
+        # Critic budget scheduling (None when method=none ⇒ original 1 critic + 1 EMA).
+        self._critic_budget_ctrl = build_critic_budget_controller(self._cfg)
 
     def sample_actions(
         self,
@@ -1118,6 +1392,7 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         prev_transition: MutableMapping[str, Tensor],
         training: bool,
     ) -> Tensor:
+        del interaction_step
         if training:
             temperature = 1.0
         else:
@@ -1130,6 +1405,31 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         observations = torch.as_tensor(observations, dtype=torch.float32).to(self._device)
 
         with torch.no_grad():
+            # SDER / LCER: replace ζ path entirely (do not stack).
+            ctrl = self._rollout_explore_ctrl
+            if training and ctrl is not None and getattr(ctrl, "replaces_zeta", False):
+                features = self._actor.apply("encode", observations, training=False)
+                mean, std = self._actor.apply(
+                    "get_mean_and_std",
+                    observations=observations,
+                    training=False,
+                )
+                actions, stats = ctrl.apply_replace(
+                    features=features,
+                    mean=mean,
+                    std=std,
+                    temperature=temperature,
+                    actor=self._actor,
+                    device=self._device,
+                )
+                self._last_rollout_explore_stats = stats
+                return actions.cpu().numpy()
+
+            mean, std = self._actor.apply(
+                "get_mean_and_std",
+                observations=observations,
+                training=False,
+            )
             (
                 self._cached_noise,
                 actions,
@@ -1145,8 +1445,24 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                 zeta_cdf=self._zeta_cdf,
             )
 
-        return actions.cpu().numpy()
+            # Eval / non-training: never apply extra rollout exploration.
+            # Additive schemes (TCE etc.) only — SDER/LCER handled above.
+            if training and ctrl is not None and not getattr(ctrl, "replaces_zeta", False):
+                actions, stats = ctrl.apply(
+                    baseline_actions=actions,
+                    observations=observations,
+                    mean=mean,
+                    std=std,
+                    noise=self._cached_noise,
+                    temperature=temperature,
+                    actor=self._actor,
+                    critic=self._critic,
+                    prev_transition=prev_transition,
+                    device=self._device,
+                )
+                self._last_rollout_explore_stats = stats
 
+        return actions.cpu().numpy()
     def process_transition(self, transition: MutableMapping[str, Tensor]) -> None:
         # Track write range so the scheduler can reset reuse metadata on overwrite.
         # TorchUniformBuffer only advances `_current_idx` when an n-step transition commits.
@@ -1176,7 +1492,8 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
         if self._scheduled_sampler.enabled:
             self._scheduled_sampler.set_env_step(int(env_step))
 
-    def update(self) -> dict[str, Any]:
+    def _sample_prepared_batch(self) -> dict[str, torch.Tensor]:
+        """Sample one A+C (or uniform) batch and apply the same device/obs/reward prep as update()."""
         if self._scheduled_sampler.enabled:
             batch = cast(dict[str, torch.Tensor], self._scheduled_sampler.sample())
         else:
@@ -1194,9 +1511,20 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         if self._cfg.normalize_reward:
             assert self.reward_normalizer is not None
-            # batch["unnormalized_reward"] = batch["reward"].clone()
             batch["reward"] = self.reward_normalizer.normalize_rewards(batch["reward"])
+        return batch
 
+    def update(self) -> dict[str, Any]:
+        batch = self._sample_prepared_batch()
+        ctrl = self._actor_opt_ctrl
+        if ctrl is not None and hasattr(ctrl, "set_progress"):
+            ctrl.set_progress(int(self._ag_ldc_env_step))
+
+        actor_due=self._update_step % self._cfg.actor_update_period==0
+        if actor_due:
+            used_lr=self._actor.optimizer.param_groups[0]['lr']
+            if self._cfg.early_kl_end:
+                ctrl.kl_threshold=early.budget(self._ag_ldc_env_step,self._cfg)
         # Update step
         _update_info = _update_networks(
             batch=batch,
@@ -1216,7 +1544,17 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             ag_ldc_v2_mods=self._ag_ldc_v2_mods,
             ag_ldc_v2_state=self._ag_ldc_v2_state,
             actor_opt_ctrl=self._actor_opt_ctrl,
+            rollout_eval_ctrl=self._rollout_eval_ctrl,
+            replay_buffer=self._replay_buffer,
+            critic_budget_ctrl=self._critic_budget_ctrl,
+            resample_batch_fn=self._sample_prepared_batch if self._critic_budget_ctrl is not None else None,
+            update_step=int(self._update_step),
+            dgas_state=self._dgas_state,
         )
+        if actor_due:
+            _update_info["early/actor_lr"]=used_lr
+            if hasattr(ctrl,'kl_threshold'):
+                _update_info["early/delta"]=ctrl.kl_threshold
         self._update_step += 1
         # Convert tensors to floats
         update_info: dict[str, float] = {}
@@ -1228,6 +1566,9 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
 
         if self._scheduled_sampler.enabled:
             update_info.update(self._scheduled_sampler.get_stats())
+
+        if self._last_rollout_explore_stats:
+            update_info.update(self._last_rollout_explore_stats)
 
         return update_info
 
@@ -1272,6 +1613,15 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
             agent_state["ag_ldc_v2"] = st_v2
         if self._actor_opt_ctrl is not None:
             agent_state["actor_opt"] = self._actor_opt_ctrl.state_dict()
+        if self._rollout_eval_ctrl is not None and hasattr(self._rollout_eval_ctrl, "state_dict"):
+            agent_state["rollout_eval"] = self._rollout_eval_ctrl.state_dict()
+        if self._rollout_explore_ctrl is not None and hasattr(self._rollout_explore_ctrl, "state_dict"):
+            agent_state["rollout_explore"] = self._rollout_explore_ctrl.state_dict()
+            agent_state["cached_noise"] = self._cached_noise.detach().cpu()
+            agent_state["cur_noise_repeat_count"] = int(self._cur_noise_repeat_count.item())
+            agent_state["cur_noise_repeat_n"] = int(self._cur_noise_repeat_n.item())
+        if self._critic_budget_ctrl is not None and hasattr(self._critic_budget_ctrl, "state_dict"):
+            agent_state["critic_budget"] = self._critic_budget_ctrl.state_dict()
         torch.save(agent_state, os.path.join(path, "agent_state.pt"))
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved checkpoint {self._update_step} at {path}.")
 
@@ -1324,6 +1674,34 @@ class FlashSACAgent(BaseAgent[FlashSACConfig]):
                     self._ag_ldc_v2_mods.pred_optimizer.load_state_dict(st2["pred_optimizer"])
             if self._actor_opt_ctrl is not None and "actor_opt" in agent_state:
                 self._actor_opt_ctrl.load_state_dict(agent_state["actor_opt"])
+            if (
+                self._rollout_eval_ctrl is not None
+                and "rollout_eval" in agent_state
+                and hasattr(self._rollout_eval_ctrl, "load_state_dict")
+            ):
+                self._rollout_eval_ctrl.load_state_dict(agent_state["rollout_eval"])
+            if (
+                self._rollout_explore_ctrl is not None
+                and "rollout_explore" in agent_state
+                and hasattr(self._rollout_explore_ctrl, "load_state_dict")
+            ):
+                self._rollout_explore_ctrl.load_state_dict(agent_state["rollout_explore"])
+            if (
+                self._critic_budget_ctrl is not None
+                and "critic_budget" in agent_state
+                and hasattr(self._critic_budget_ctrl, "load_state_dict")
+            ):
+                self._critic_budget_ctrl.load_state_dict(agent_state["critic_budget"])
+            if "cached_noise" in agent_state:
+                self._cached_noise = agent_state["cached_noise"].to(self._device)
+            if "cur_noise_repeat_count" in agent_state:
+                self._cur_noise_repeat_count = torch.tensor(
+                    int(agent_state["cur_noise_repeat_count"]), dtype=torch.int32, device=self._device
+                )
+            if "cur_noise_repeat_n" in agent_state:
+                self._cur_noise_repeat_n = torch.tensor(
+                    int(agent_state["cur_noise_repeat_n"]), dtype=torch.int32, device=self._device
+                )
 
         if self._cfg.load_reward_normalizer:
             assert self.reward_normalizer is not None
